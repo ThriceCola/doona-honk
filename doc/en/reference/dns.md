@@ -228,6 +228,8 @@ Only unquoted `->` and `outbound:` suffixes select detours. Inside a quoted URI 
 | DoQ | Supported through the outbound's UDP-capable `PacketTransport`. |
 | DoH3 | Supported through the outbound's UDP-capable `PacketTransport`. |
 
+A group with an [`exit`](./groups.md#exit) carries TCP, DoT, DoH and proxied UDP upstreams over the route's TCP stream. DoQ and DoH3 filter out synthesized multi-hop routes before group selection. An eligible UDP-capable node, including a configured chain with UDP support or a route that collapses to one eligible node, can serve them. A selected `block` remains terminal.
+
 ## DNS routing
 
 `routing` contains ordered `request` and `response` rules. The first matching rule wins. Arguments inside one condition are OR-ed; conditions joined with `&&` are AND-ed. Prefix a condition with `!` to negate it.
@@ -297,6 +299,7 @@ dns {
 }
 ```
 
+- A chain has no server hostname of its own. Its physical hops keep their own subscription tags.
 - Only `subtag()` rules are evaluated for node hosts; ordinary rules, the fallback and unmatched hosts still use the bootstrap resolver. Other queries carry no subscription, so `subtag()` and `!subtag()` are false for them.
 - A claimed lookup queries only the selected upstream, honors `strategy` and `use_host`, and skips the cache and response rules. It never falls back, so its failure fails the physical node or probe connection.
 - A claim applies to the hostname. It is not an end-to-end policy for the download destination. A download's preliminary URL lookup for routing is best effort; proxied URL domains are still resolved by the proxy, while that proxy's own node-server lookup obeys the rule. Downloads using an explicit bootstrap resolver bypass the hook.
@@ -362,7 +365,7 @@ In a preference mode, both families remain queryable. For a non-preferred A/AAAA
 
 ### Bootstrap dial order
 
-The same strategy orders bootstrap-resolved addresses for an upstream hostname. `both` and `preferipv4` dial IPv4 first; `preferipv6` dials IPv6 first. TCP, DoT, DoH, DoQ, DoH3, and proxied DNS try subsequent addresses after a failed dial. Direct UDP uses its one retry for the other family before another address in the same family, then reuses the successful socket. The compatibility-only `ipv4only` and `ipv6only` strategies filter upstream dial candidates to that family.
+The same strategy controls upstream bootstrap queries and dial order for an upstream hostname. Domain-upstream bootstrap addresses are cached per DNS generation (TTL clamped to 30–300 seconds, with stale fallback and invalidation on network changes or full DNS cache flush; see [upstream bootstrap resolution and caching](../design/dns.md#upstream-bootstrap-resolution-and-caching)). `both` and `preferipv4` dial IPv4 first; `preferipv6` dials IPv6 first. Within each family, honk promotes the most recently succeeded address without overriding the preferred family. TCP, DoT, DoH, DoQ, DoH3, and proxied DNS try subsequent addresses after a failed dial. Direct UDP uses its one retry for the other family before another address in the same family, then reuses the successful socket. The compatibility-only `ipv4only` and `ipv6only` strategies query and dial only that family for upstream hostnames.
 
 ## Cache and fixed TTL
 

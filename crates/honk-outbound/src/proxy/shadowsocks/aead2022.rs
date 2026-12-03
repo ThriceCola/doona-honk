@@ -289,15 +289,11 @@ impl SlidingWindow {
 /// (salt + validated fixed header) is driven lazily from the read path —
 /// reading it inline would deadlock against servers that only answer after
 /// the first client payload chunk.
-pub(crate) async fn dial_stream<W, R>(
-    mut transport: super::stream::SsTransport<W, R>,
+pub(crate) async fn dial_stream<T: super::stream::SsTransport>(
+    mut server: T,
     method: Ss2022Method,
     socks_header: Vec<u8>,
-) -> anyhow::Result<super::stream::SsStream<W, R>>
-where
-    W: super::stream::SsWrite + Send + 'static,
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
+) -> anyhow::Result<super::stream::SsStream<T>> {
     // Request: salt | EIH* | enc(fixed header) | enc(variable header)
     let mut request_salt = vec![0u8; method.key_len];
     rand::rng().fill_bytes(&mut request_salt);
@@ -344,14 +340,15 @@ where
     increment_nonce(&mut send_nonce);
 
     // SIP022 3.1.4: salt + header chunks MUST go out in a single write.
-    transport.write.write_all(&request).await?;
+    server.write_all(&request).await?;
+    server.flush().await?;
 
     let prologue = super::stream::Ss2022Prologue {
         method,
         request_salt,
     };
     Ok(super::stream::SsStream::new_2022(
-        transport,
+        server,
         send_cipher,
         send_nonce,
         prologue,

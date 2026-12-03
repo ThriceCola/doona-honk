@@ -148,7 +148,7 @@ endpoint keeps its own decision token, generation, terminal transition, and
 five-tuple retirement fence.
 
 Common source admission and joined shutdown remain enabled without `rprx`;
-only the VLESS alternatives are feature-gated. Hy2/TUIC preserve the real reply
+only the VLESS and VMess alternatives are feature-gated. Hy2/TUIC preserve the real reply
 peer through bounded reassembly. Their QUIC send guard starts after source-gate
 admission and stays with the driver until the final I/O outcome is classified.
 
@@ -180,7 +180,7 @@ remaining budget determines UDP endpoint count. At the cap the fixed partition i
 | Accepted TCP flows | 16,384 | 6 each = 98,304 |
 | Retained TCP pool | 2048 | 1 each = 2048 |
 | Transient outbound dials | 1024 | 1 each = 1024 |
-| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 2 (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
+| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 1 (single-family) or 2 (dual-stack) (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
 | VLESS physical carriers | 8192 | 1 each = 8192 |
 | UDP endpoints | 32,768 | 10 each = 327,680 |
 | **Total** |  | **437,760** |
@@ -243,11 +243,12 @@ new input, and flush pending writes whenever input becomes idle. Each direction
 starts with an 8 KiB buffer. The first read that fills it marks a bulk flow, and
 that direction then uses a 65,535-byte buffer. Saturated reads therefore fit one
 maximum AnyTLS frame instead of fragmenting into 8 KiB writes or leaving a
-one-byte tail; only the first frame is small. Idle and chatty flows never grow,
-so a held connection costs 16 KiB of copy buffers instead of 128 KiB. Buffering never
+one-byte tail; only the first frame is small. Expanded directions shrink in place to 8 KiB
+after 60–120 s with no reads and writes flushed (re-expanding on a full read) and drop the
+buffer on EOF before drain; idle and chatty flows settle at 16 KiB, not 128 KiB. Buffering never
 requires the application to send another request or close before its current request leaves.
 
-Both relay paths half-close the peer at first EOF and bound only idle drain time: `DRAIN_DEADLINE` is 30 seconds without a byte of progress. An active survivor may run longer than 30 seconds; a silent survivor cannot pin accepted sockets indefinitely.
+The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice keeps its existing half-close and idle-drain policy.
 
 A client that disappears without FIN or RST is bounded separately: the TPROXY TCP listeners enable TCP keepalive (3600 s idle, 15 s interval, 4 probes) and accepted sockets inherit it. A silent client ends its relay after about an hour; a live idle client answers the probes, so long idle connections stay open. Its error is a client-side `TimedOut`, or `HostUnreachable`/`NetworkUnreachable` when the kernel had a pending ICMP/ARP soft error; all settle Score as cancellation.
 
@@ -265,7 +266,7 @@ After a real relay completes, the TCP owner settles its actual Score outcome and
 
 `splice.rs`: `relay_splice` uses bidirectional zero-copy `splice(2)` and half-close propagation between plain `TcpStream`s. The first splice in each direction probes capability. EINVAL/ENOSYS/EXDEV/EPERM before any bytes are staged trigger lossless copy fallback and set the process-wide latch. Pipe creation failure falls back to copying without setting the latch. **Never restore unidirectional splice**, which caused timeouts.
 
-`relay_auto` uses the same select-based copy loop for TLS/protocol-wrapped streams. `vision.rs` lends a Direct Vision carrier's socket to the same bidirectional engine. Both paths half-close the peer at first EOF and bound remaining drain by the idle `DRAIN_DEADLINE`: 30s without byte progress, never cutting an active survivor. This prevents silent peers pinning tasks/sockets in CLOSE-WAIT. UDP uses `UdpEndpointPool`.
+`relay_auto` copies TLS or protocol-wrapped streams in userspace. A Direct Vision carrier can lend its socket to the same bidirectional splice engine. UDP uses `UdpEndpointPool`.
 
 ## Reload and runtime generations
 
@@ -279,11 +280,15 @@ The common reload transaction normalizes the candidate's effective NFQUEUE value
 2. Reject new transparent admission.
 3. Cancel correlator cells and token-bound originals, advance the UDP initializer epoch, drain `Initializing` leases, wait for the correlator and admitted commit-pump work to become empty, and drain exact endpoint retirements.
 4. Under the publication guards below, call `EbpfBackend::publish_routing_plan(&plan, learned_domains)` when the compiled plan or learned facts changed, or datapath health requires recovery. The backend stages the inactive slot's generation-owned facts and generated functions and switches `ROUTING_POLICY_ROOT` last. A native explicit activation then resets mode using the already-owned backend, before publishing the replacement registry, DNS pointer, router, config, groups and projection. A post-root mode-reset failure commits the new generation as degraded and leaves admission fenced.
-   After publication, retire the old generation, replace its UDP and Selector warm coordinators, and synchronize health-check nodes, URLTest groups and custom group check URLs. A committed-degraded generation still completes these steps; only admission remains fenced.
+   Node health registrations, the group idle-probe table, and custom group check URLs are published under the publication guards with the runtime registry. After releasing those guards, wake newly fixed probe targets, retire the old generation, and replace its UDP and Selector warm coordinators. A committed-degraded generation still completes these steps; only admission remains fenced.
    Stopping a warm coordinator cancels retention-reconciliation waits that could depend on the other coordinator; dispatched child work is still aborted and joined before the coordinator exits. QUIC warm release and terminal close serialize on the client slot, including with native task ownership disabled; cancellation leaves the client available to terminal close.
 5. Reopen pending admission and NFQUEUE last. Rule-derived feature bits live in the policy descriptor, not a separately published static-flags map.
 
 `control/reload/transaction.rs` holds `reload_lock` around candidate preparation and commit. The changed-generation publication takes `router` → `config` → `datapath_flags.publication()` (native explicit source activation only) → `ebpf`, then the DNS projection-publication guard → `group_manager` → `outbound_id_map` → `active_routing_plan` → `runtime_registry`. Within those guards, the provider's DNS publication guard is acquired after backend staging and immediately before registry authority replacement, and remains held through the existing DNS pointer commit. Backend staging therefore does not hold provider admission, while registry transfer, callback installation and Score authority publication remain fenced from new old-generation DNS admissions. Native no-op activation takes `config` → flags publication → `ebpf`, without a router replacement. `mode.rs` standalone mode/fence updates take the flags mutex → `ebpf`; `reset_for_activation` takes neither again and performs no await. NFQUEUE fence/reopen runs outside the router/config publication guards. This records existing lock edges, not permission to add new ones; changes remain subject to CONTRIBUTING §2/§11 and human review.
+
+The Rust `reload_group_manager()` API refuses a partial rebuild if either the published or requested groups contain an `exit`. Pass the candidate directly to `reload_runtime_config` or use SIGHUP; do not overwrite the active config first. The full transaction publishes group health and DNS together, while admitted DNS queries keep their original generation.
+
+Full reload takes the registration write lock under the runtime registry and provider publication guards. A standalone group rebuild takes it under the group manager write lock, after releasing the registry read lock. Clash delay completion checks the physical runtime and registration in that order; it releases both locks before notifying health listeners and rechecks authority before feedback. URLTest reselection also requires the original manager to remain published.
 
 `RoutingPushPlan::compile` is the only userspace lowering path; there is no caller-selected slot or separate domain-publication handshake. The `routing_policy.rs` ABI is `RoutingInput` 128 bytes, `RoutingDecision` 24 bytes, and `RoutingPolicyDescriptor` 24 bytes. Real eBPF requires Linux 6.12+; generated process-name matching checks `pname_len` before fixed-offset reads for the 6.12 verifier. Loaded routing slots must expose the current output layout in BTF.
 

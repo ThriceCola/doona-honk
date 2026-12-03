@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
+pub(super) fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
     let text = format!(
         "global {{ data_dir: '{}'\n nfqueue_enable: false\n dial_mode: ip }}\nrouting {{ fallback: direct }}\n{extra}",
@@ -17,7 +17,10 @@ fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     .unwrap()
 }
 
-fn admit(loaded: LoadedConfig, active: &Config) -> Result<ValidatedConfig, DetailedConfigError> {
+pub(super) fn admit(
+    loaded: LoadedConfig,
+    active: &Config,
+) -> Result<ValidatedConfig, DetailedConfigError> {
     admit_with_limits(loaded, active, SourceLimits::default())
 }
 
@@ -475,63 +478,6 @@ fn external_hosts_require_active_authorization_including_symlink_targets() {
     );
 }
 
-#[test]
-fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut loaded = fixture(
-        temp.path(),
-        "node { tls: 'trojan://credential@127.0.0.1:443#tls' }",
-    );
-    let ech = temp.path().join("private.ech");
-    let tls = loaded.config.nodes[0].tls_mut().unwrap();
-    tls.ech_config_path = Some(ech.to_string_lossy().into_owned());
-    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
-    let active = loaded.config.clone();
-    assert_eq!(
-        admit(loaded.clone(), &active)
-            .err()
-            .unwrap()
-            .diagnostic
-            .code,
-        "missing-offline-dependency"
-    );
-    fs::write(&ech, "not base64!!").unwrap();
-    let error = admit(loaded.clone(), &active).err().unwrap();
-    assert_eq!(error.diagnostic.code, "invalid-tls-config");
-    assert!(!error.to_string().contains("credential"));
-    assert!(!error.to_string().contains("private.ech"));
-    fs::write(&ech, "AA==\n").unwrap();
-    let admitted = admit(loaded.clone(), &active).unwrap();
-    assert_eq!(admitted.dependencies[0].bytes, 5);
-    assert_eq!(
-        admitted.dependencies,
-        admitted
-            .recapture_dependencies(
-                &active,
-                Path::new(&active.global.data_dir),
-                SourceLimits::default(),
-                &[],
-            )
-            .unwrap()
-    );
-    fs::remove_file(&ech).unwrap();
-    loaded.config.nodes[0].tls_mut().unwrap().ech_config = Some("AA==".into());
-    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
-    let admitted = admit(loaded, &active).unwrap();
-    assert!(admitted.dependencies.is_empty());
-    assert!(
-        admitted
-            .recapture_dependencies(
-                &active,
-                Path::new(&active.global.data_dir),
-                SourceLimits::default(),
-                &[],
-            )
-            .unwrap()
-            .is_empty()
-    );
-}
-
 fn cache_body(
     data_dir: &Path,
     subscription: &honk_config::subscription::Subscription,
@@ -774,6 +720,39 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
         .collect();
     assert!(names.contains(&"active"));
     assert!(!names.contains(&"cached"));
+}
+
+#[test]
+fn offline_chain_admission_binds_the_effective_provider_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "subscription { provider: 'https://example.invalid/feed' }\nnode {\n via: front -> land\n front: 'socks5://127.0.0.1:1080'\n}\ngroup { pool { filter: name(via) } }",
+    );
+    let mut active = loaded.config.clone();
+    let sub = loaded.config.subscriptions[0].clone();
+    let error = admit(loaded.clone(), &active).err().unwrap();
+    assert_eq!(error.diagnostic.code, "invalid-chain-hop-reference");
+
+    const CACHED: &str = "socks5://127.0.0.1:1081#land";
+    const LIVE: &str = "socks5://127.0.0.1:1082#land";
+    let _cache = cache_body(Path::new(&active.global.data_dir), &sub, CACHED);
+    let cached = admit(loaded.clone(), &active).unwrap().config;
+    active
+        .nodes
+        .extend(parse_subscription_content_with_diagnostics(&sub, LIVE, &mut Vec::new()).unwrap());
+    let live = admit(loaded, &active).unwrap().config;
+
+    let cached_id = cached.groups[0].nodes[0];
+    let live_id = live.groups[0].nodes[0];
+    assert_ne!(cached_id, live_id);
+    for (config, via, body) in [(cached, cached_id, CACHED), (live, live_id, LIVE)] {
+        let expected_land = honk_config::node::Node::from_share_link(body).unwrap().id;
+        let via = config.nodes.iter().find(|node| node.id == via).unwrap();
+        assert_eq!(via.name, "via");
+        assert_eq!(via.resolved_chain_hops().unwrap()[1], expected_land);
+        config.validate_assembled().unwrap();
+    }
 }
 
 #[test]

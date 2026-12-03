@@ -31,59 +31,29 @@ mod stream;
 
 use async_trait::async_trait;
 use hkdf::Hkdf;
-use honk_config::node::{Node, ShadowsocksConfig, ShadowsocksPlugin};
+use honk_config::node::{Node, ShadowsocksPlugin};
 use rand::Rng;
 use sha1::Sha1;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::debug;
 
 use super::addr;
+use super::packet::send_with_admission_check;
 use super::{
-    MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
-    ProxyStream, SharedSourceOutbound, TcpOutbound,
+    AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport,
+    ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
 };
 use aead2022::{Ss2022Method, Ss2022UdpSession};
-use stream::{SsTransport, SsWrite};
 
 pub(crate) const SS_SUBKEY_INFO: &[u8] = b"ss-subkey";
 pub(crate) const CHUNK_MAX_LEN: usize = 0x3FFF; // 2^14 - 1
 // The UDP wire-length bound includes address headers, padding, and AEAD tags.
 const UDP_PACKET_BUFFER_SIZE: usize = u16::MAX as usize + 1;
-
-/// The one-shot request a dial sends: the encoded target address plus what the
-/// returned stream must report back as its destination.
-struct SsRequest {
-    header: Vec<u8>,
-    target: SocketAddr,
-    target_domain: Option<String>,
-}
-
-impl SsRequest {
-    fn new(target: SocketAddr, target_domain: Option<&str>) -> anyhow::Result<Self> {
-        Ok(Self {
-            header: addr::encode_address(target, target_domain)?,
-            target,
-            target_domain: target_domain.map(str::to_string),
-        })
-    }
-}
-
-/// A plugin honk cannot carry must fail before the connection is made:
-/// dialing plain Shadowsocks at an obfuscated server only surfaces later as an
-/// unexplained cipher error.
-fn ensure_plugin_supported(config: &ShadowsocksConfig) -> anyhow::Result<()> {
-    match config.plugin.as_ref() {
-        Some(ShadowsocksPlugin::Unsupported(name)) => {
-            anyhow::bail!("unsupported Shadowsocks plugin {name:?}")
-        }
-        _ => Ok(()),
-    }
-}
 
 /// Whether `method` names a Shadowsocks 2022 (SIP022) cipher.
 pub(crate) fn is_2022_method(method: &str) -> bool {
@@ -366,113 +336,76 @@ impl ShadowsocksHandler {
         key
     }
 
-    /// Shared dial tail: run the cipher-family prologue over the connected
-    /// carrier and return the inline codec stream (no relay task).
-    async fn start_relay<W, R>(
+    /// Shared dial tail: run the cipher-family prologue on the connected
+    /// server stream and return the inline codec stream (no relay task).
+    ///
+    /// `coalesce` is set when simple-obfs sits under the cipher. That plugin
+    /// frames the first bytes it sees, so the salt and the sealed header must
+    /// leave in one write. A plain node keeps the two writes.
+    async fn start_relay<T: stream::SsTransport>(
         &self,
         method: &str,
         password: &str,
-        mut transport: SsTransport<W, R>,
-        request: SsRequest,
-    ) -> anyhow::Result<ProxyStream>
-    where
-        W: SsWrite + Send + 'static,
-        R: AsyncRead + Unpin + Send + 'static,
-    {
-        crate::runtime::flow_observation::milestone(
-            crate::runtime::flow_observation::Milestone::TransportReady,
-        );
-        let stream: Box<dyn super::AsyncReadWrite> = if is_2022_method(method) {
-            let method_2022 = Ss2022Method::new(method, password)?;
-            Box::new(aead2022::dial_stream(transport, method_2022, request.header).await?)
-        } else {
-            let conf = CipherConf::for_method(method)?;
-            let master_key = Self::master_key(password, conf.key_len);
-
-            // Legacy prologue: send salt and the header chunk, then return.
-            // The response salt is read from the read path (2022 parity) —
-            // servers may delay it until the first target payload, so
-            // reading it here would deadlock dial().
-            let mut send_salt = vec![0u8; conf.salt_len];
-            rand::rng().fill_bytes(&mut send_salt);
-            let mut send_subkey = vec![0u8; conf.key_len];
-            hkdf_sha1_derive(&master_key, &send_salt, &mut send_subkey);
-            let send_cipher = AeadCipher::new(method, &send_subkey)?;
-
-            let mut send_nonce = vec![0u8; conf.nonce_len];
-            // A plugin rewrites the first bytes it sees, so salt and header
-            // must leave in one write to share one envelope. A plain node keeps
-            // its two writes.
-            if W::REWRITES_FIRST_WRITE {
-                let mut sealed = Vec::with_capacity(request.header.len() + 4096);
-                seal_chunks_into(&send_cipher, &mut send_nonce, &request.header, &mut sealed)?;
-                let mut request = Vec::with_capacity(send_salt.len() + sealed.len());
-                request.extend_from_slice(&send_salt);
-                request.extend_from_slice(&sealed);
-                transport.write.write_all(&request).await?;
+        server: T,
+        header: Vec<u8>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        coalesce: bool,
+    ) -> anyhow::Result<ProxyStream> {
+        let prologue = async {
+            let stream: Box<dyn AsyncReadWrite> = if is_2022_method(method) {
+                let method_2022 = Ss2022Method::new(method, password)?;
+                Box::new(aead2022::dial_stream(server, method_2022, header).await?)
             } else {
-                transport.write.write_all(&send_salt).await?;
-                stream::write_all_sealed(
-                    &mut transport.write,
-                    &send_cipher,
-                    &mut send_nonce,
-                    &request.header,
-                )
-                .await?;
-            }
+                let conf = CipherConf::for_method(method)?;
+                let master_key = Self::master_key(password, conf.key_len);
+                let mut server = server;
 
-            let prologue = stream::LegacyPrologue {
-                conf,
-                master_key,
-                method: method.to_string(),
+                // Legacy prologue: send salt and the header chunk, then return.
+                // The response salt is read from the read path (2022 parity) —
+                // servers may delay it until the first target payload, so
+                // reading it here would deadlock dial().
+                let mut send_salt = vec![0u8; conf.salt_len];
+                rand::rng().fill_bytes(&mut send_salt);
+                let mut send_subkey = vec![0u8; conf.key_len];
+                hkdf_sha1_derive(&master_key, &send_salt, &mut send_subkey);
+                let send_cipher = AeadCipher::new(method, &send_subkey)?;
+                let mut send_nonce = vec![0u8; conf.nonce_len];
+                if coalesce {
+                    let mut sealed = Vec::with_capacity(header.len() + 4096);
+                    seal_chunks_into(&send_cipher, &mut send_nonce, &header, &mut sealed)?;
+                    let mut request = Vec::with_capacity(send_salt.len() + sealed.len());
+                    request.extend_from_slice(&send_salt);
+                    request.extend_from_slice(&sealed);
+                    server.write_all(&request).await?;
+                } else {
+                    server.write_all(&send_salt).await?;
+                    stream::write_all_sealed(&mut server, &send_cipher, &mut send_nonce, &header)
+                        .await?;
+                }
+                server.flush().await?;
+
+                let prologue = stream::LegacyPrologue {
+                    conf,
+                    master_key,
+                    method: method.to_string(),
+                };
+                Box::new(stream::SsStream::new_legacy(
+                    server,
+                    send_cipher,
+                    send_nonce,
+                    prologue,
+                ))
             };
-            Box::new(stream::SsStream::new_legacy(
-                transport,
-                send_cipher,
-                send_nonce,
-                prologue,
-            ))
+            anyhow::Ok(stream)
         };
-        crate::runtime::flow_observation::milestone(
-            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-        );
+        let stream =
+            crate::runtime::flow_observation::request_write(std::pin::pin!(prologue)).await?;
         Ok(ProxyStream {
             stream,
-            target_addr: request.target,
-            target_domain: request.target_domain,
+            target_addr: target,
+            target_domain: target_domain.map(|s| s.to_string()),
         })
-    }
-
-    /// Wrap the connected socket in the node's plugin, if it declares one, and
-    /// run the cipher prologue over it.
-    ///
-    /// The plugin sits *under* the cipher — it carries Shadowsocks ciphertext
-    /// and never sees plaintext — so both halves are wrapped before the salt
-    /// and header chunk are written.
-    async fn relay_over(
-        &self,
-        node: &Node,
-        server: TcpStream,
-        method: &str,
-        password: &str,
-        request: SsRequest,
-    ) -> anyhow::Result<ProxyStream> {
-        match node.shadowsocks().and_then(|config| config.plugin.as_ref()) {
-            Some(ShadowsocksPlugin::Obfs(obfs_config)) => {
-                let plan = obfs::Plan::new(obfs_config, node.host(), node.port);
-                let (read, write) = server.into_split();
-                let carrier = SsTransport {
-                    write: obfs::Writer::new(write, plan.clone()),
-                    read: obfs::Reader::new(read, &plan),
-                };
-                self.start_relay(method, password, carrier, request).await
-            }
-            _ => {
-                let (read, write) = server.into_split();
-                self.start_relay(method, password, SsTransport { write, read }, request)
-                    .await
-            }
-        }
     }
 }
 
@@ -494,15 +427,28 @@ impl TcpOutbound for ShadowsocksHandler {
         } else {
             CipherConf::for_method(method)?;
         }
-        ensure_plugin_supported(config)?;
+        if let Some(ShadowsocksPlugin::Unsupported(name)) = config.plugin.as_ref() {
+            anyhow::bail!("unsupported Shadowsocks plugin {name:?}");
+        }
 
         let addr = format!("{}:{}", node.host(), node.port);
         debug!("Shadowsocks: connecting to {} for target {}", addr, target);
-        let server = crate::util::connect_outbound(&addr, connect_timeout).await?;
+        let server = crate::util::connect_proxy(&addr, connect_timeout).await?;
 
-        let request = SsRequest::new(target, target_domain)?;
-        self.relay_over(node, server, method, password, request)
-            .await
+        let header = addr::encode_address(target, target_domain)?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TransportReady,
+        );
+        self.relay(
+            node,
+            method,
+            password,
+            server,
+            header,
+            target,
+            target_domain,
+        )
+        .await
     }
 
     async fn dial_with_tcp(
@@ -516,10 +462,150 @@ impl TcpOutbound for ShadowsocksHandler {
         let config = node.shadowsocks().unwrap();
         let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
         let password = config.password.as_deref().unwrap_or("");
-        ensure_plugin_supported(config)?;
-        let request = SsRequest::new(target, target_domain)?;
-        self.relay_over(node, server, method, password, request)
-            .await
+        let header = addr::encode_address(target, target_domain)?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TransportReady,
+        );
+        self.relay(
+            node,
+            method,
+            password,
+            server,
+            header,
+            target,
+            target_domain,
+        )
+        .await
+    }
+
+    async fn dial_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        _options: TunnelDialOptions,
+    ) -> anyhow::Result<ProxyStream> {
+        let config = runtime.node.shadowsocks().unwrap();
+        let method = config.encryption.as_deref().unwrap_or("aes-128-gcm");
+        let password = config.password.as_deref().unwrap_or("");
+        let header = addr::encode_address(target, target_domain)?;
+        match config.plugin.clone() {
+            Some(ShadowsocksPlugin::Obfs(obfs_config)) => {
+                let plan = obfs::Plan::new(&obfs_config, runtime.node.host(), runtime.node.port);
+                self.relay_obfs(
+                    method,
+                    password,
+                    carrier,
+                    plan,
+                    header,
+                    target,
+                    target_domain,
+                )
+                .await
+            }
+            Some(ShadowsocksPlugin::Unsupported(name)) => {
+                anyhow::bail!("unsupported Shadowsocks plugin {name:?}")
+            }
+            None => {
+                self.relay_plain(method, password, carrier, header, target, target_domain)
+                    .await
+            }
+        }
+    }
+}
+
+impl ShadowsocksHandler {
+    async fn relay_plain(
+        &self,
+        method: &str,
+        password: &str,
+        carrier: Box<dyn AsyncReadWrite>,
+        header: Vec<u8>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> anyhow::Result<ProxyStream> {
+        self.start_relay(
+            method,
+            password,
+            carrier,
+            header,
+            target,
+            target_domain,
+            false,
+        )
+        .await
+    }
+
+    async fn relay_obfs(
+        &self,
+        method: &str,
+        password: &str,
+        carrier: Box<dyn AsyncReadWrite>,
+        plan: obfs::Plan,
+        header: Vec<u8>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> anyhow::Result<ProxyStream> {
+        let relay = self.start_relay(
+            method,
+            password,
+            obfs::Carrier::new(carrier, plan),
+            header,
+            target,
+            target_domain,
+            true,
+        );
+        let relay: std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<ProxyStream>> + Send>,
+        > = Box::pin(relay);
+        relay.await
+    }
+}
+
+impl ShadowsocksHandler {
+    /// Put simple-obfs under the cipher when the node declares it, then run
+    /// the prologue. The same path serves a socket and a chained hop.
+    async fn relay<T: stream::SsTransport>(
+        &self,
+        node: &Node,
+        method: &str,
+        password: &str,
+        server: T,
+        header: Vec<u8>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> anyhow::Result<ProxyStream> {
+        match node.shadowsocks().and_then(|config| config.plugin.as_ref()) {
+            Some(ShadowsocksPlugin::Obfs(config)) => {
+                let plan = obfs::Plan::new(config, node.host(), node.port);
+                self.start_relay(
+                    method,
+                    password,
+                    obfs::Carrier::new(server, plan),
+                    header,
+                    target,
+                    target_domain,
+                    true,
+                )
+                .await
+            }
+            Some(ShadowsocksPlugin::Unsupported(name)) => {
+                anyhow::bail!("unsupported Shadowsocks plugin {name:?}")
+            }
+            None => {
+                self.start_relay(
+                    method,
+                    password,
+                    server,
+                    header,
+                    target,
+                    target_domain,
+                    false,
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -726,6 +812,25 @@ impl SsUdpTransport {
         Ok(())
     }
 
+    async fn send(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+    ) -> std::io::Result<()> {
+        let domain = addr::dialed_name(self.target_domain.as_deref(), domain);
+        if target == self.target && domain == self.target_domain.as_deref() {
+            return self
+                .send_sealed(&self.socks, target.port(), data, admitted)
+                .await;
+        }
+        let mut socks = [0u8; MAX_SOCKS_ADDR_LEN];
+        let len = encode_socks_addr(target, domain, &mut socks)?;
+        self.send_sealed(&socks[..len], target.port(), data, admitted)
+            .await
+    }
+
     /// The reply source a decoded inner address stands for, or `None` for a
     /// domain other than the dialed one (never resolved: it names no IP).
     fn reply_peer(&self, peer: &addr::SocksAddr) -> Option<SocketAddr> {
@@ -822,16 +927,25 @@ impl MultiTargetTransport for SsUdpTransport {
         _confirmed: bool,
         admitted: Option<&AtomicBool>,
     ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.target_domain.as_deref(), domain);
-        if target == self.target && domain == self.target_domain.as_deref() {
-            return self
-                .send_sealed(&self.socks, target.port(), data, admitted)
-                .await;
-        }
-        let mut socks = [0u8; MAX_SOCKS_ADDR_LEN];
-        let len = encode_socks_addr(target, domain, &mut socks)?;
-        self.send_sealed(&socks[..len], target.port(), data, admitted)
-            .await
+        self.send(target, domain, data, admitted).await
+    }
+
+    async fn send_to_checked(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&AtomicBool>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<()> {
+        let local_admitted = AtomicBool::new(false);
+        let admitted = admitted.unwrap_or(&local_admitted);
+        send_with_admission_check(
+            self.send(target, domain, data, Some(admitted)),
+            admitted,
+            current,
+        )
+        .await
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {

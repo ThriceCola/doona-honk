@@ -1,49 +1,14 @@
 use async_trait::async_trait;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::proxy::uot::{AddrDecoder, AddrFraming, Decoder, MAX_PACKET_SIZE};
+use crate::proxy::chain::native_udp_writer_handoff;
+use crate::proxy::uot::{Decoder, MAX_PACKET_SIZE, StreamUotTransport};
 use crate::proxy::vless::cool;
 use crate::proxy::{AsyncReadWrite, FramePoison, MultiTargetTransport, PacketTransport};
 
 type Reader = tokio::io::ReadHalf<Box<dyn AsyncReadWrite>>;
-
-struct VlessPacketWriter {
-    stream: tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
-    /// UoT request, sent in front of the first datagram.
-    setup: Option<bytes::Bytes>,
-}
-
-impl VlessPacketWriter {
-    /// A partially written frame cannot be resumed, so an interrupted write
-    /// poisons the stream. `observed` publishes the sending flow's first
-    /// request milestone once the frame is delivered; `admitted` is set when
-    /// the frame starts onto the wire.
-    async fn write_frame(
-        &mut self,
-        poison: &FramePoison,
-        frame: &[u8],
-        observed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let write = poison.begin(admitted)?;
-        let stream = &mut self.stream;
-        let write_all = async {
-            stream.write_all(frame).await?;
-            stream.flush().await
-        };
-        if observed {
-            crate::runtime::flow_observation::request_write(std::pin::pin!(write_all)).await?;
-        } else {
-            write_all.await?;
-        }
-        self.setup = None;
-        write.complete();
-        Ok(())
-    }
-}
 
 async fn read_chunk(stream: &mut Reader, chunk: &mut [u8]) -> std::io::Result<usize> {
     let size = stream.read(chunk).await?;
@@ -59,35 +24,52 @@ async fn read_chunk(stream: &mut Reader, chunk: &mut [u8]) -> std::io::Result<us
 /// Native command-UDP: one fixed target, bare `[u16 length][payload]` frames.
 pub(super) struct VlessConnectedTransport {
     reader: tokio::sync::Mutex<(Reader, Decoder)>,
-    writer: tokio::sync::Mutex<VlessPacketWriter>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>>,
     poison: FramePoison,
     target: SocketAddr,
+    tls_handoff: Option<bool>,
 }
 
 impl VlessConnectedTransport {
-    pub(super) fn new(stream: Box<dyn AsyncReadWrite>, target: SocketAddr) -> Self {
+    pub(super) fn new(
+        stream: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        tls_handoff: Option<bool>,
+    ) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: tokio::sync::Mutex::new((reader, Decoder::default())),
-            writer: tokio::sync::Mutex::new(VlessPacketWriter {
-                stream: writer,
-                setup: None,
-            }),
+            writer: tokio::sync::Mutex::new(writer),
             poison: FramePoison::default(),
             target,
+            tls_handoff,
         }
     }
 
-    async fn send(&self, data: &[u8]) -> std::io::Result<()> {
+    async fn send(
+        &self,
+        data: &[u8],
+        current: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> std::io::Result<()> {
         if data.is_empty() || data.len() > MAX_NATIVE_PACKET_SIZE {
             return Err(crate::proxy::PacketRejection::InvalidSize.into());
         }
         let packet = crate::proxy::uot::encode_packet(data, MAX_PACKET_SIZE)?;
-        self.writer
-            .lock()
-            .await
-            .write_frame(&self.poison, &packet, false, None)
-            .await
+        let mut writer = self.writer.lock().await;
+        if let Some(current) = current {
+            let tls_handoff = self
+                .tls_handoff
+                .ok_or(crate::proxy::PacketRejection::Policy)?;
+            return self
+                .poison
+                .write_checked(&mut *writer, &packet, None, tls_handoff, current)
+                .await;
+        }
+        let write = self.poison.begin(None)?;
+        writer.write_all(&packet).await?;
+        writer.flush().await?;
+        write.complete();
+        Ok(())
     }
 }
 
@@ -106,11 +88,19 @@ impl PacketTransport for VlessConnectedTransport {
     }
 
     async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send(data).await
+        self.send(data, None).await
     }
 
     async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send(data).await
+        self.send(data, None).await
+    }
+
+    async fn send_packet_checked(
+        &self,
+        data: &[u8],
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<()> {
+        self.send(data, Some(current)).await
     }
 
     async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
@@ -127,136 +117,6 @@ impl PacketTransport for VlessConnectedTransport {
     }
 }
 
-/// Non-connect UoT v2 over a VLESS TCP command stream: the request names the
-/// first destination, then every datagram in both directions carries its own
-/// address, so one stream serves all destinations of a client source and
-/// replies keep their real source. The request and first datagram share one
-/// write; the open-time target is the default for ordinary sends and the only
-/// domain a reply source may project back to.
-pub(crate) struct VlessUotTransport {
-    reader: tokio::sync::Mutex<(Reader, AddrDecoder)>,
-    writer: tokio::sync::Mutex<VlessPacketWriter>,
-    poison: FramePoison,
-    target: SocketAddr,
-    target_domain: Option<Box<str>>,
-}
-
-impl VlessUotTransport {
-    pub(super) fn new(
-        stream: Box<dyn AsyncReadWrite>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        request: bytes::Bytes,
-    ) -> Self {
-        let (reader, writer) = tokio::io::split(stream);
-        Self {
-            reader: tokio::sync::Mutex::new((reader, AddrDecoder::new(AddrFraming::UOT_V1))),
-            writer: tokio::sync::Mutex::new(VlessPacketWriter {
-                stream: writer,
-                setup: Some(request),
-            }),
-            poison: FramePoison::default(),
-            target,
-            target_domain: target_domain.map(Box::from),
-        }
-    }
-
-    /// The one send path of `send_packet`, `send_packet_confirmed` and `send_to`.
-    async fn send_inner(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let mut writer = self.writer.lock().await;
-        let frame = AddrFraming::UOT_V1.encode(
-            writer.setup.as_deref().unwrap_or_default(),
-            target,
-            domain,
-            data,
-            MAX_PACKET_SIZE,
-        )?;
-        writer
-            .write_frame(&self.poison, &frame, confirmed, admitted)
-            .await
-    }
-}
-
-impl std::fmt::Debug for VlessUotTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VlessUotTransport")
-            .field("target", &self.target)
-            .finish_non_exhaustive()
-    }
-}
-
-#[async_trait]
-impl PacketTransport for VlessUotTransport {
-    fn relay_addr(&self) -> SocketAddr {
-        self.target
-    }
-
-    fn allows_full_cone_replies(&self) -> bool {
-        true
-    }
-
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            false,
-            None,
-        )
-        .await
-    }
-
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(self.target, self.target_domain.as_deref(), data, true, None)
-            .await
-    }
-
-    async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let (stream, decoder) = &mut *reader;
-        loop {
-            if let Some(frame) =
-                decoder.next_packet(output, self.target, self.target_domain.as_deref())?
-            {
-                match frame.packet {
-                    Some(packet) => return Ok(packet),
-                    None => continue,
-                }
-            }
-            let mut chunk = [0; 16 * 1024];
-            let size = read_chunk(stream, &mut chunk).await?;
-            decoder.push(&chunk[..size])?;
-        }
-    }
-}
-
-#[async_trait]
-impl MultiTargetTransport for VlessUotTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, confirmed, admitted)
-            .await
-    }
-
-    fn frame_stream_torn(&self) -> bool {
-        self.poison.is_set()
-    }
-}
-
 impl VLessHandler {
     /// Non-connect UoT v2 over the retained carrier. Nothing is published
     /// until the returned preparation commits.
@@ -267,7 +127,7 @@ impl VLessHandler {
         domain: Option<&str>,
         timeout: std::time::Duration,
     ) -> anyhow::Result<(
-        Arc<VlessUotTransport>,
+        Arc<StreamUotTransport>,
         crate::proxy::transport::TransportPreparation,
     )> {
         let vless = runtime.node.vless().unwrap();
@@ -284,7 +144,14 @@ impl VLessHandler {
             .prepare_retained_carrier(runtime, uuid, header, timeout)
             .await?;
         Ok((
-            Arc::new(VlessUotTransport::new(stream, target, domain, request)),
+            Arc::new(StreamUotTransport::new(
+                stream,
+                target,
+                domain.map(Box::from),
+                request,
+                native_udp_writer_handoff(&runtime.node),
+                None,
+            )),
             preparation,
         ))
     }
@@ -320,7 +187,11 @@ impl VLessHandler {
         let transport: Arc<dyn PacketTransport> = if path == VlessUdpPath::Xudp {
             cool::connect_single_xudp(stream, target, domain, [0; 8]).await?
         } else {
-            Arc::new(VlessConnectedTransport::new(stream, target))
+            Arc::new(VlessConnectedTransport::new(
+                stream,
+                target,
+                native_udp_writer_handoff(&runtime.node),
+            ))
         };
         Ok(publish_on_commit(transport, preparation))
     }
@@ -533,6 +404,39 @@ impl PacketOutbound for VLessHandler {
         let path = Self::udp_path(&runtime.node, target.port())?;
         self.open_udp(runtime, path, target, target_domain, connect_timeout)
             .await
+    }
+
+    /// Native UDP only: XUDP and the multiplexed paths need sessions owned
+    /// by this node's runtime, which a tunneled hop does not dial.
+    async fn dial_udp_over(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        options: crate::proxy::TunnelDialOptions,
+    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        if !runtime.node.supports_tunneled_udp() {
+            return Err(crate::proxy::TunnelUnsupported("vless udp").into());
+        }
+        let stream = Self::start_tunneled(
+            &runtime.node,
+            carrier,
+            CMD_UDP,
+            target,
+            target_domain,
+            options,
+        )
+        .await?;
+        let stream = crate::proxy::chain::locate_udp_exit_stream(stream);
+        let tls_handoff = crate::proxy::chain::UDP_EXIT_HOP
+            .try_with(|exit| exit.tls_handoff)
+            .ok();
+        Ok(Arc::new(VlessConnectedTransport::new(
+            stream,
+            target,
+            tls_handoff,
+        )))
     }
 
     async fn dial_udp_transport_speculative_runtime(

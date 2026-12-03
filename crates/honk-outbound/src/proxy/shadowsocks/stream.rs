@@ -1,6 +1,6 @@
 //! Shadowsocks TCP stream as an inline codec: `AsyncRead`/`AsyncWrite`
-//! implemented directly over the server socket, no relay task and no
-//! duplex. The control plane's `copy_bidirectional` drives
+//! implemented directly over the carrier without a relay task or duplex bridge.
+//! The control plane's `copy_bidirectional` drives
 //! encryption/decryption in the caller's task, removing two task hops and
 //! two copies per byte from the old `shadowsocks_relay` data path (single
 //! core saturated ~1.15Gbps → target dae's 1.5Gbps+).
@@ -9,8 +9,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::proxy::AsyncReadWrite;
 use crate::transport_quality::tcp::TcpPressure;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -25,48 +26,61 @@ use super::{
 const SEND_BUF_CAP: usize = RELAY_BATCH + 8192;
 const RECV_BUF_CAP: usize = RELAY_BATCH + 8192;
 
-/// Response-prologue driver for 2022 connections: read and validate the
-/// server's salt + fixed header (+ first payload chunk) from the read
-/// path, not inline in `dial` — servers only answer after the first client
-/// payload chunk, so reading the response in `dial` deadlocks.
+/// Legacy and 2022 response prologues run on the read path because servers may wait for payload.
 type PrologueFuture<R> = Pin<
     Box<dyn std::future::Future<Output = io::Result<(R, AeadCipher, Vec<u8>, Vec<u8>)>> + Send>,
 >;
 
-/// Socket access for the carrier under the codec: the raw write half, or a
-/// plugin wrapper that owns it. Monomorphized, so a plain node's pressure
-/// samples are the same direct half calls as before.
-pub(crate) trait SsWrite: AsyncWrite + Unpin {
-    fn tcp(&self) -> &TcpStream;
-    /// A plugin rewrites the first bytes it sees, so the salt and the sealed
-    /// header must leave in one write to share one envelope.
-    const REWRITES_FIRST_WRITE: bool;
+/// Carrier an [`SsStream`] runs over. A `TcpStream` splits into owned
+/// halves and keeps its pressure sampler; a boxed stream (e.g. an inner
+/// proxy hop) splits through `tokio::io::split` and has no physical socket
+/// to sample.
+pub(crate) trait SsTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    type Read: AsyncRead + Unpin + Send + 'static;
+    type Write: AsyncWrite + Unpin + Send + 'static;
+
+    fn into_parts(self) -> (Self::Read, Self::Write, TcpPressure);
+
+    /// The physical socket behind the write half, if any.
+    fn socket(write: &Self::Write) -> Option<&TcpStream>;
 }
 
-impl SsWrite for OwnedWriteHalf {
-    fn tcp(&self) -> &TcpStream {
-        self.as_ref()
+impl SsTransport for TcpStream {
+    type Read = OwnedReadHalf;
+    type Write = OwnedWriteHalf;
+
+    fn into_parts(self) -> (OwnedReadHalf, OwnedWriteHalf, TcpPressure) {
+        let pressure = TcpPressure::new(&self);
+        let (read_half, write_half) = self.into_split();
+        (read_half, write_half, pressure)
     }
 
-    const REWRITES_FIRST_WRITE: bool = false;
+    fn socket(write: &OwnedWriteHalf) -> Option<&TcpStream> {
+        Some(write.as_ref())
+    }
 }
 
-/// A connected transport: the two halves the codec drives. A declared plugin
-/// sits inside both of them and carries ciphertext, never plaintext.
-pub(crate) struct SsTransport<W, R> {
-    pub(crate) write: W,
-    pub(crate) read: R,
+impl SsTransport for Box<dyn AsyncReadWrite> {
+    type Read = ReadHalf<Self>;
+    type Write = WriteHalf<Self>;
+
+    fn into_parts(self) -> (Self::Read, Self::Write, TcpPressure) {
+        let (read_half, write_half) = tokio::io::split(self);
+        (read_half, write_half, TcpPressure::default())
+    }
+
+    fn socket(_: &Self::Write) -> Option<&TcpStream> {
+        None
+    }
 }
 
-/// Stream state for one Shadowsocks TCP connection after the salt/header
-/// prologue (which `dial` completes before returning this type).
-pub(crate) struct SsStream<W = OwnedWriteHalf, R = OwnedReadHalf> {
-    write_half: W,
+/// Inline Shadowsocks codec over a carrier with a deferred response prologue.
+pub(crate) struct SsStream<T: SsTransport> {
+    write_half: T::Write,
     pressure: TcpPressure,
     peer_authenticated: bool,
-    /// Read half, parked inside the pending 2022 prologue future until the
-    /// response header has been consumed.
-    read_half: Option<R>,
+    /// The response prologue owns the carrier's read half until it completes.
+    read_half: Option<T::Read>,
     send_cipher: AeadCipher,
     send_nonce: Vec<u8>,
     /// Sealed output waiting to be flushed (poll_write seals once, then
@@ -75,8 +89,8 @@ pub(crate) struct SsStream<W = OwnedWriteHalf, R = OwnedReadHalf> {
     send_off: usize,
     recv_cipher: Option<AeadCipher>,
     recv_nonce: Vec<u8>,
-    /// 2022 only: pending response prologue (salt + fixed header).
-    recv_prologue: Option<PrologueFuture<R>>,
+    /// Pending response salt (legacy) or salt, header, and first chunk (2022).
+    recv_prologue: Option<PrologueFuture<T::Read>>,
     recv_pending_len: Option<u16>,
     /// Raw inbound bytes: plaintext at the front (`plain_start..plain_end`),
     /// undecrypted carry right after it (`carry` bytes).
@@ -86,21 +100,21 @@ pub(crate) struct SsStream<W = OwnedWriteHalf, R = OwnedReadHalf> {
     carry: usize,
 }
 
-impl<W: SsWrite, R: AsyncRead + Unpin + Send + 'static> SsStream<W, R> {
+impl<T: SsTransport> SsStream<T> {
     #[cfg(test)]
     pub(crate) fn new(
-        transport: SsTransport<W, R>,
+        inner: T,
         send_cipher: AeadCipher,
         send_nonce: Vec<u8>,
         recv_cipher: AeadCipher,
         recv_nonce: Vec<u8>,
     ) -> Self {
-        let pressure = TcpPressure::new(transport.write.tcp());
+        let (read_half, write_half, pressure) = inner.into_parts();
         Self {
-            write_half: transport.write,
+            write_half,
             pressure,
             peer_authenticated: true,
-            read_half: Some(transport.read),
+            read_half: Some(read_half),
             send_cipher,
             send_nonce,
             send_buf: Vec::with_capacity(SEND_BUF_CAP),
@@ -119,15 +133,15 @@ impl<W: SsWrite, R: AsyncRead + Unpin + Send + 'static> SsStream<W, R> {
     /// 2022 constructor: the response prologue is deferred to the read
     /// path (see [`PrologueFuture`]).
     pub(crate) fn new_2022(
-        transport: SsTransport<W, R>,
+        inner: T,
         send_cipher: AeadCipher,
         send_nonce: Vec<u8>,
         prologue: Ss2022Prologue,
     ) -> Self {
-        let pressure = TcpPressure::new(transport.write.tcp());
-        let recv_prologue: PrologueFuture<R> = Box::pin(prologue.run(transport.read));
+        let (read_half, write_half, pressure) = inner.into_parts();
+        let recv_prologue: PrologueFuture<T::Read> = Box::pin(prologue.run(read_half));
         Self {
-            write_half: transport.write,
+            write_half,
             pressure,
             peer_authenticated: false,
             read_half: None,
@@ -149,15 +163,15 @@ impl<W: SsWrite, R: AsyncRead + Unpin + Send + 'static> SsStream<W, R> {
     /// Legacy constructor: only the request side (salt + header chunk) is
     /// written in `dial`; the response salt is read from the read path.
     pub(crate) fn new_legacy(
-        transport: SsTransport<W, R>,
+        inner: T,
         send_cipher: AeadCipher,
         send_nonce: Vec<u8>,
         prologue: LegacyPrologue,
     ) -> Self {
-        let pressure = TcpPressure::new(transport.write.tcp());
-        let recv_prologue: PrologueFuture<R> = Box::pin(prologue.run(transport.read));
+        let (read_half, write_half, pressure) = inner.into_parts();
+        let recv_prologue: PrologueFuture<T::Read> = Box::pin(prologue.run(read_half));
         Self {
-            write_half: transport.write,
+            write_half,
             pressure,
             peer_authenticated: false,
             read_half: None,
@@ -175,23 +189,27 @@ impl<W: SsWrite, R: AsyncRead + Unpin + Send + 'static> SsStream<W, R> {
             carry: 0,
         }
     }
-}
 
-impl<W, R> SsStream<W, R> {
     fn tag_len(&self) -> usize {
         16
     }
 
     /// Preload decrypted plaintext (the prologue's first response chunk) so
-    /// the first `poll_read` serves it before touching the socket.
+    /// the first `poll_read` serves it before reading from the carrier.
     pub(crate) fn prefill_plaintext(&mut self, data: &[u8]) {
         self.recv_buf[..data.len()].copy_from_slice(data);
         self.plain_start = 0;
         self.plain_end = data.len();
     }
+
+    fn observe_pressure(&mut self) {
+        if let Some(socket) = T::socket(&self.write_half) {
+            self.pressure.observe(socket);
+        }
+    }
 }
 
-impl<W, R> std::fmt::Debug for SsStream<W, R> {
+impl<T: SsTransport> std::fmt::Debug for SsStream<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SsStream")
             .field("send_pending", &(self.send_buf.len() - self.send_off))
@@ -201,13 +219,13 @@ impl<W, R> std::fmt::Debug for SsStream<W, R> {
     }
 }
 
-impl<W: SsWrite, R: AsyncRead + Unpin> AsyncRead for SsStream<W, R> {
+impl<T: SsTransport> AsyncRead for SsStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Drive a pending 2022 response prologue first.
+        // The response prologue supplies the cipher before payload decryption.
         if self.recv_prologue.is_some() {
             let this = self.as_mut().get_mut();
             let fut = this.recv_prologue.as_mut().expect("checked above");
@@ -220,7 +238,7 @@ impl<W: SsWrite, R: AsyncRead + Unpin> AsyncRead for SsStream<W, R> {
                     this.prefill_plaintext(&first_payload);
                     if !first_payload.is_empty() {
                         this.peer_authenticated = true;
-                        this.pressure.observe(this.write_half.tcp());
+                        this.observe_pressure();
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -268,7 +286,7 @@ impl<W: SsWrite, R: AsyncRead + Unpin> AsyncRead for SsStream<W, R> {
             }
             if out_len > 0 {
                 this.peer_authenticated = true;
-                this.pressure.observe(this.write_half.tcp());
+                this.observe_pressure();
                 out.advance(out_len);
                 return Poll::Ready(Ok(()));
             }
@@ -336,7 +354,7 @@ impl<W: SsWrite, R: AsyncRead + Unpin> AsyncRead for SsStream<W, R> {
             })?;
             if out_len > 0 {
                 this.peer_authenticated = true;
-                this.pressure.observe(this.write_half.tcp());
+                this.observe_pressure();
             }
             this.plain_start = 0;
             this.plain_end = out_len;
@@ -366,7 +384,7 @@ impl<W: SsWrite, R: AsyncRead + Unpin> AsyncRead for SsStream<W, R> {
     }
 }
 
-impl<W: SsWrite, R: Unpin> AsyncWrite for SsStream<W, R> {
+impl<T: SsTransport> AsyncWrite for SsStream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -415,8 +433,8 @@ impl<W: SsWrite, R: Unpin> AsyncWrite for SsStream<W, R> {
     }
 }
 
-impl<W: SsWrite, R: Unpin> SsStream<W, R> {
-    /// Drive the sealed buffer toward the socket; `Ok(())` means fully
+impl<T: SsTransport> SsStream<T> {
+    /// Drive the sealed buffer toward the carrier. `Ok(())` means fully
     /// drained (buffer reset).
     fn poll_flush_ciphertext(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.send_off < self.send_buf.len() {
@@ -435,7 +453,7 @@ impl<W: SsWrite, R: Unpin> SsStream<W, R> {
             };
             self.send_off += n;
             if self.peer_authenticated {
-                self.pressure.observe(self.write_half.tcp());
+                self.observe_pressure();
             }
         }
         self.send_buf.clear();
@@ -538,8 +556,7 @@ impl Ss2022Prologue {
     }
 }
 
-/// Flush helper for the legacy prologue path (one-shot sealed write).
-pub(crate) async fn write_all_sealed<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_all_sealed<W: AsyncWrite + Unpin + ?Sized>(
     inner: &mut W,
     cipher: &AeadCipher,
     nonce: &mut [u8],

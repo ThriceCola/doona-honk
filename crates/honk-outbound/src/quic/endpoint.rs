@@ -54,16 +54,25 @@ where
     client_endpoint_with_mtu_and_owner(ipv6, 1252, owner, Some(runtime))
 }
 
-pub(super) fn clamp_quic_payload_size(mtu: u16) -> u16 {
+pub(crate) fn clamp_quic_payload_size(mtu: u16) -> u16 {
     mtu.clamp(1200, 65527)
 }
 
 pub(super) fn default_gso_enabled(max_udp_payload_size: u16) -> bool {
     max_udp_payload_size > 1252
 }
-pub(super) const MAX_QUIC_GSO_SEGMENTS: usize = 16;
+pub(crate) const MAX_QUIC_GSO_SEGMENTS: usize = 16;
 
-pub(super) fn gso_transmit_segments(enabled: bool, kernel_max: usize) -> usize {
+pub(crate) fn quic_gso_enabled(mtu: u16) -> bool {
+    static GSO_OVERRIDE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        std::env::var("HONK_QUIC_GSO")
+            .ok()
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    });
+    (*GSO_OVERRIDE).unwrap_or_else(|| default_gso_enabled(clamp_quic_payload_size(mtu)))
+}
+
+pub(crate) fn gso_transmit_segments(enabled: bool, kernel_max: usize) -> usize {
     if enabled {
         kernel_max.min(MAX_QUIC_GSO_SEGMENTS)
     } else {
@@ -96,16 +105,10 @@ where
         .ok_or_else(|| io::Error::other("no async runtime available for QUIC"))?;
     let io = tokio::net::UdpSocket::from_std(socket)?;
     let inner = quinn::udp::UdpSocketState::new((&io).into())?;
-    static GSO_OVERRIDE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        std::env::var("HONK_QUIC_GSO")
-            .ok()
-            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    });
-    let gso = (*GSO_OVERRIDE).unwrap_or_else(|| default_gso_enabled(max_udp_payload_size));
     let socket = Arc::new(NoGsoUdpSocket {
         io,
         inner,
-        gso,
+        gso: quic_gso_enabled(max_udp_payload_size),
         _owner: owner,
     });
     Endpoint::new_with_abstract_socket(
@@ -221,6 +224,18 @@ impl<T: Send + Sync + 'static> quinn::AsyncUdpSocket for NoGsoUdpSocket<T> {
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
         self.io.try_io(tokio::io::Interest::WRITABLE, || {
             self.inner.send((&self.io).into(), transmit)
+        })
+    }
+
+    fn try_send_with_status(&self, transmit: &quinn::udp::Transmit) -> io::Result<bool> {
+        if let Some(stride) = transmit.segment_size
+            && (stride == 0
+                || transmit.contents.len().div_ceil(stride) > self.max_transmit_segments())
+        {
+            return Ok(false);
+        }
+        self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.inner.send_with_status((&self.io).into(), transmit)
         })
     }
 
@@ -340,5 +355,61 @@ mod tests {
             .unwrap();
         drop(poller);
         assert_eq!(capacity.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn quic_status_respects_honk_socket_boundaries() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for gso in [false, true] {
+                let io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let inner = quinn::udp::UdpSocketState::new((&io).into()).unwrap();
+                let socket = NoGsoUdpSocket {
+                    io,
+                    inner,
+                    gso,
+                    _owner: (),
+                };
+                let source = socket.local_addr().unwrap();
+                let cap = socket.max_transmit_segments();
+                let destination = peer.local_addr().unwrap();
+                socket.io.writable().await.unwrap();
+                let submit = |contents: &[u8], segment_size| {
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination,
+                            ecn: None,
+                            contents,
+                            segment_size,
+                            src_ip: None,
+                        })
+                        .unwrap()
+                };
+                assert!(!submit(b"invalid", Some(0)));
+                assert!(!submit(&vec![0xee; cap * 64 + 1], Some(64)));
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !submit(&vec![0; 65536], None),
+                    "tolerated EMSGSIZE is not submission"
+                );
+                let payload: Vec<_> = (0..cap * 64 - 1).map(|i| i as u8).collect();
+                for (bytes, stride) in [
+                    (b"plain".as_slice(), None),
+                    (b"equal", Some(5)),
+                    (b"short", Some(9)),
+                    (&payload, Some(64)),
+                ] {
+                    assert!(submit(bytes, stride));
+                    for expected in bytes.chunks(stride.unwrap_or(bytes.len())) {
+                        let mut buf = [0; 128];
+                        let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(from, source);
+                        assert_eq!(&buf[..n], expected);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("native UDP submission or receipt timed out");
     }
 }

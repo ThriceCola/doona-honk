@@ -1,3 +1,4 @@
+mod bootstrap_cache;
 mod pressure;
 mod query;
 mod routing_dial;
@@ -121,6 +122,7 @@ fn test_group(
         groups: vec![],
         default: None,
         final_outbound: None,
+        exit: None,
         check_url: None,
         check_interval: None,
         tolerance: 50,

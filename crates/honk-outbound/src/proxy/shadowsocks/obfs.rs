@@ -25,7 +25,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::aead2022::unix_timestamp;
-use super::stream::SsWrite;
+use super::stream::SsTransport;
+use crate::transport_quality::tcp::TcpPressure;
 
 /// Bound on the response header: the peer controls how many bytes it can send
 /// without a `\r\n\r\n` terminator.
@@ -220,6 +221,10 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         Poll::Ready(Ok(()))
     }
 
+    pub(crate) fn inner(&self) -> &W {
+        &self.inner
+    }
+
     /// Frame up to [`TLS_FRAME_CAP`] bytes of `buf` as TLS records.
     fn frame_records(&mut self, buf: &[u8]) -> usize {
         let accepted = buf.len().min(TLS_FRAME_CAP);
@@ -296,14 +301,6 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Writer<W> {
             other => other,
         }
     }
-}
-
-impl<W: SsWrite> SsWrite for Writer<W> {
-    fn tcp(&self) -> &TcpStream {
-        self.inner.tcp()
-    }
-
-    const REWRITES_FIRST_WRITE: bool = true;
 }
 
 #[derive(Clone, Copy)]
@@ -525,6 +522,121 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
                 }
             }
         }
+    }
+}
+
+/// simple-obfs wrapped around a Shadowsocks carrier.
+///
+/// The cipher prologue writes through this value, then [`SsTransport::into_parts`]
+/// returns the same reader and writer. Splitting earlier would reset the
+/// handshake and put the salt in a second envelope.
+pub(crate) struct Carrier<T: SsTransport> {
+    plan: Plan,
+    state: CarrierState<T>,
+}
+
+enum CarrierState<T: SsTransport> {
+    Whole(T),
+    Split {
+        read: Reader<T::Read>,
+        write: Writer<T::Write>,
+        pressure: TcpPressure,
+    },
+    /// `ensure` parks the old state here while `into_parts` runs.
+    Moving,
+}
+
+impl<T: SsTransport> Carrier<T> {
+    pub(crate) fn new(inner: T, plan: Plan) -> Self {
+        Self {
+            plan,
+            state: CarrierState::Whole(inner),
+        }
+    }
+
+    fn ensure(&mut self) {
+        if !matches!(self.state, CarrierState::Whole(_)) {
+            return;
+        }
+        let CarrierState::Whole(inner) = std::mem::replace(&mut self.state, CarrierState::Moving)
+        else {
+            unreachable!("checked above");
+        };
+        let (read, write, pressure) = inner.into_parts();
+        self.state = CarrierState::Split {
+            read: Reader::new(read, &self.plan),
+            write: Writer::new(write, self.plan.clone()),
+            pressure,
+        };
+    }
+
+    fn read_half(self: Pin<&mut Self>) -> Pin<&mut Reader<T::Read>> {
+        let this = self.get_mut();
+        this.ensure();
+        let CarrierState::Split { read, .. } = &mut this.state else {
+            unreachable!("ensure splits a whole carrier");
+        };
+        Pin::new(read)
+    }
+
+    fn write_half(self: Pin<&mut Self>) -> Pin<&mut Writer<T::Write>> {
+        let this = self.get_mut();
+        this.ensure();
+        let CarrierState::Split { write, .. } = &mut this.state else {
+            unreachable!("ensure splits a whole carrier");
+        };
+        Pin::new(write)
+    }
+}
+
+impl<T: SsTransport> AsyncRead for Carrier<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.read_half().poll_read(cx, buf)
+    }
+}
+
+impl<T: SsTransport> AsyncWrite for Carrier<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write_half().poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write_half().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write_half().poll_shutdown(cx)
+    }
+}
+
+impl<T: SsTransport> SsTransport for Carrier<T> {
+    type Read = Reader<T::Read>;
+    type Write = Writer<T::Write>;
+
+    fn into_parts(mut self) -> (Self::Read, Self::Write, TcpPressure) {
+        self.ensure();
+        match self.state {
+            CarrierState::Split {
+                read,
+                write,
+                pressure,
+            } => (read, write, pressure),
+            CarrierState::Whole(_) | CarrierState::Moving => {
+                unreachable!("ensure splits a whole carrier")
+            }
+        }
+    }
+
+    fn socket(write: &Self::Write) -> Option<&TcpStream> {
+        T::socket(write.inner())
     }
 }
 

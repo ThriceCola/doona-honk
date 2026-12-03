@@ -228,6 +228,8 @@ upstream {
 | DoQ | 支持经出站的 UDP-capable `PacketTransport`。 |
 | DoH3 | 支持经出站的 UDP-capable `PacketTransport`。 |
 
+带 [`exit`](./groups.md#出口) 的组通过路由的 TCP 流传输 TCP、DoT、DoH 和经代理的 UDP 上游。DoQ 和 DoH3 在组选路前排除由组出口组成的多跳路由。支持 UDP 且符合条件的节点可以承载这两种上游，包括支持 UDP 的配置链和折叠为一个合格节点的路由。选中的 `block` 仍是终止动作。
+
 ## DNS 路由
 
 `routing` 里是排好序的 `request` 和 `response` 规则，第一条匹配的生效。同一个条件里的参数按 OR 组合；用 `&&` 连起来的条件按 AND 组合。条件前加 `!` 表示取反。
@@ -297,6 +299,7 @@ dns {
 }
 ```
 
+- 代理链本身没有服务器域名；各物理节点的域名保留各自的订阅标签。
 - 节点域名只匹配含 `subtag()` 的规则；普通规则、fallback 和没匹配上的域名仍走 bootstrap 解析。其他查询不带订阅，对它们来说 `subtag()` 和 `!subtag()` 都是 false。
 - 被接管的查询只发往选中的上游，遵守 `strategy` 和 `use_host`，不走缓存和 response 规则，也不回退：查询失败就表示物理节点连接或探测连接失败。
 - 接管按域名生效，不是端到端的下载目标解析策略。下载时为选路而预先解析 URL 域名，只是尽力而为；代理下载的 URL 域名仍由代理解析，而承载代理自身的节点服务器解析遵守这条规则。显式使用 bootstrap 解析器的下载绕过这个 hook。
@@ -362,7 +365,7 @@ dns {
 
 ### bootstrap 拨号顺序
 
-同一策略也决定上游主机名经 bootstrap 解析后的拨号顺序。`both` 和 `preferipv4` 先拨 IPv4，`preferipv6` 先拨 IPv6。TCP、DoT、DoH、DoQ、DoH3 以及经代理承载的 DNS，在拨号失败后会继续试后面的地址。直连 UDP 把那唯一一次重试优先给另一个地址族，再考虑同族的其他地址，并复用连接成功的 socket。`ipv4only` 和 `ipv6only` 只在兼容格式里可用，会把上游拨号候选限制在对应地址族。
+同一策略也控制上游主机名的 bootstrap 查询与拨号顺序。域名上游的 bootstrap 解析结果按 DNS generation 缓存（TTL 钳制在 30–300 秒，带 stale 回退，并在网络变化或全量 DNS 缓存清空时标记待刷新；见[上游 bootstrap 解析与缓存](../design/dns.md#上游-bootstrap-解析与缓存)）。`both` 和 `preferipv4` 先拨 IPv4，`preferipv6` 先拨 IPv6；在各自地址族内，honk 会把最近一次成功的地址提前，但不会覆盖偏好地址族。TCP、DoT、DoH、DoQ、DoH3 以及经代理承载的 DNS，在拨号失败后会继续试后面的地址。直连 UDP 把那唯一一次重试优先给另一个地址族，再考虑同族的其他地址，并复用连接成功的 socket。`ipv4only` 和 `ipv6only` 只在兼容格式里可用，对上游主机名只查询并拨号对应地址族。
 
 ## 缓存与固定 TTL
 
