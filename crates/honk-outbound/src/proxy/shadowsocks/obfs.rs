@@ -535,6 +535,7 @@ pub(crate) struct Carrier<T: SsTransport> {
     state: CarrierState<T>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum CarrierState<T: SsTransport> {
     Whole(T),
     Split {

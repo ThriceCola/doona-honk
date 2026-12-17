@@ -6,7 +6,9 @@
 
 控制面负责透明代理入口、内核交接、用户态路由、嗅探、出站选择、中继、资源 admission 和运行时发布。内核怎么把流量交给用户态，见[数据路径设计](./datapath.md)。代理组策略和健康状态怎么驱动选择，见[代理组设计](./groups.md)；DNS 运行时行为见 [DNS 设计](./dns.md)。
 
-主要实现在 `crates/honk-core/src/control/`。控制面读取 `EbpfBackend` 状态，并把 TCP 流或 `PacketTransport` UDP 契约交给 `honk-outbound`。
+启用可选的 `embedded` feature 后，无需 HTTP listener 即可使用这套控制面。`EmbeddedEngine` 提供进程内管理 router，在捕获关闭期间保留已存配置与恢复能力，并可在不关闭控制面的前提下启动或停止一个调用方提供的裸 IP TUN。[Netstack 设计](./netstack.md)定义裸 TUN 捕获 profile；管理 router 见 [API 参考](../reference/api.md)。
+
+主要实现在 `crates/honk-core/src/control/`。控制平面共享同一个 `PolicyBackend` 发布 cell，并把 TCP 流或 `PacketTransport` UDP 契约交给 `honk-outbound`。TC 专属操作从该 cell 借用 `EbpfBackend` 能力，始终保留原 backend guard。
 
 模块分工：
 
@@ -31,7 +33,7 @@
 
 配置诊断在初始化 tracing 之前就收集。加载或配置校验提前失败时，先往标准错误输出已有的非终止诊断，每条只输出一次，然后由二进制程序返回一次脱敏后的终止错误。加载成功时，诊断会等到配置指定的 tracing 订阅器就绪后再输出。之后运行时的致命错误仍按原有方式写入日志文件。
 
-启动时保持内核 admission 关闭，直到用户态能够接收每个重定向流：
+以下启动顺序描述 TC；配置 XDP/TUN 则使用下述 packet supervisor 与各自[捕获 setup](./datapath.md)。构建缺少 `legacy-tc`（`ebpf`）时，XDP/TUN 捕获在配置选定 packet backend 后取得真实 instance lock。所选消费端能够接收全部捕获流量前，准入保持关闭：
 
 1. 真实模式取得 `/run/honk-core.lock`，最多等待 240 秒让前一个实例退出，并把进程 PID 发布到已锁文件；`honk-core reload` 读取该 PID 并发送 `SIGHUP`。未取得锁的后继实例在读取配置和打开状态数据库之前退出。Mock 模式不取得进程全局锁。
 2. 加载并校验配置、选择 `global.data_dir`，在任何网络 I/O 前初始化进程 bypass mark，提升 `RLIMIT_NOFILE`，并取得一次不可变的描述符预算快照。
@@ -46,6 +48,22 @@
     `DATAPATH_STATE_MAP[0]` 设为 ready。之后 TCP accept loop 在控制面 supervisor
     里运行。
 
+编译路由、已学习域名、连通性、模式标志、准入与清理共用接口。软件 backend 以 `Unsupported` 拒绝 TC 能力；共享策略发布本身不授予 HostFacts。TUN owner 可在真实来源就绪后提供经认证的应用 socket 事实。
+
+配置为 XDP 和 TUN 的 daemon 共用 packet supervisor、mode/flags coordinator、订阅 authorization 及完整 control-command dispatch。软件 flags 在 scope 准入前以禁用 NFQUEUE 的状态初始化，保持恢复后的 mode；发布失败进入 joined startup cleanup。这两条路径不创建 TC listener 或 NFQUEUE helper；原 `PacketEndpoints::new()` 嵌入生命周期保持不变。
+
+TUN 和启用 Host 的 XDP 在捕获前准备 DNS bind 地址，并将候选交给 `start_driven`；未启用 Host 的 XDP 无需预备地址。两个设备 runtime 在等待 `owner.poll_ready` 或失败启动清理时都持续服务唯一 `PacketDriver`。Supervisor ready 不等于 capture ready：只有真实设备/拓扑提交后调用 `capture_ready()`，才允许 lifecycle Running。TUN 的 setup/FD owner 与[保留 guard 的停止顺序](./datapath.md#停止与失败保留)不属于共享 policy backend。
+
+启动拒绝外来的物理 XDP，不接管旧对象或 reader；物理 link 由 FD 持有。Host 出口使用 FD 持有的 TCX link，每个绑定有独立的私有 TUN；持久 setup 收据属于独立 TUN 后端。
+
+物理 XDP Endpoint 策略重载先准备候选，逐成员替换 link，再发布软件 Router/config。已保留的流保持原 owner，重载面向新流；跨设备及与软件发布之间并非原子。策略更新期间同一新 tuple 的并发首包可能分别进入内核和 Endpoint；回滚不撤销窗口中建立的 hold 或 CT。UDP 没有 CT（包括 NOTRACK 或 CT 尚未确认）时，即使没有重载，DSCP/MAC 或策略变化也可能改变执行者。hold 收集器最后重读一个空闲、未保留条目后，XDP 可能命中并刷新，收集器仍将其删除：该新流首包进入 Endpoint，后续包可能进入内核。RX owner 或 worker 在 Endpoint 建立保留前停顿约 29 秒也可能丢失 hold。这些是已接受的窗口。
+
+TUN 的有效进程 mark 是 required：初始化存储一致的 `(mark, required)`，用真实 TCP/UDP socket 回读，并传播后续 mark 失败。独立 DNS 及两个管理 API listener 均在 bind/listen 前设置并回读 M，让握手期间的 accepted child 就已继承；TC 透明 accepted socket 清 mark 的规则不适用于这些普通 TUN 服务 socket。Clash bind/mark 失败报告 API unavailable，native API 失败拒绝启动；授权不变。`/configs` 对象的 `tun` 字段报告已接受的 device、MTU 和 stack，顶层 `ipv6` 跟随 `address6`；两者都不证明 runtime 健康。`PacketUserspace` 原生 datapath 摘要报告 `kind: "userspace"`、`visibility: "partial"`、`ebpf: null` 与 `x-honk.routing`（`active`/`disabled`/`degraded`/`unknown`）。
+
+XDP 的可选轮询资源由进程启动点持有，与不可变的 `ResourceBudget` 尺寸值分开。唯一不可克隆的 publisher 派生共享 participant 句柄，普通 embedding 构造器不创建配额。reload、owner 替换或所有句柄被释放都不能重新初始化进程槽。有限 mutex 账本在整个进程最多允许一个同步 Busy 区间，持锁期间不访问设备/策略、不跨 await。按完整 BOOTTIME 时长计费，包括有用工作和调度停顿；结算未知时禁用 Busy，而不是退款。未结算活动区间跨过的补充边界作废，债务保留。
+
+轮询参数随现有本地配置提交发布。唯一 publisher 必须先按旧/已经暂存的策略把空闲账本推进至发布时间，**之后**才暂存新 W/B；保留推进所得的未来边界，不赠送 reload 配额。活动区间不会因发布而推进或补充。participant 的已知不匹配可在提交前拒绝；若准备后 publisher 发生竞争更新，participant 的本地提交仍被接受，但实际状态只能为 Event/mismatch，不能修改账本。预留和每个有限 Busy 段都重检本地 revision、独立的进程 revision 和 publisher 关闭状态。这些版本只控制可选调度，不构成 scoped flow/fact 权威。参数发布清空资格，不迁移 flow、不重启 TCP。
+
 `RealEbpfBackend` 负责 aya program、map、link、持久分配器处理和真实的 NFQUEUE 集
 成。`MockEbpfBackend` 在没有特权内核资源时，提供同样的控制面接口。请求的 NFQUEUE
 路径如果过不了锁交接后的固定队列前置检查，或者过不了随后 admission 之前的队列、
@@ -57,7 +75,7 @@
 
 真实 backend 在 pin map 之后启动失败时，启动 guard 只删除本次成功创建的临时 pin；没能替换的已有 pin，以及无关的已有 pin，都不归本次所有。`UDP_DECISION_SEQUENCE` 和 `ROUTING_GENERATION_SEQUENCE` 在启动失败和普通清理之后都会保留；启动成功时，临时 pin 的所有权转给 backend 清理。
 
-关闭时在资源消失之前逆序释放所有权。顺序是：fence NFQUEUE；关闭数据路径 admission；拒绝新的用户态工作；取消并排空持有的 verdict 和 UDP initializer；停止 UDP driver 和 removal 处理；停止接口 watcher，并等进行中的批次结束；卸载 BPF hook；按[业务连接宽限等待](../reference/global.md#关闭)规则执行可选等待；关闭剩余连接；退役出站运行时；停止 NFQUEUE；停止 DNS controller 和 persistence；最后清理 generation 持有的 BPF 状态。普通清理保留固定分配器。之后 listener 和 `daens`/link-pair 的所有权离开作用域。
+关闭时在资源消失前逆序释放所有权：fence NFQUEUE、关闭数据路径准入、拒绝新的用户态工作、取消并排空持有的 verdict 和 UDP initializer、停止 UDP driver 和 removal 处理、停止接口 watcher（等待进行中的批次完成）、卸载 TC backend 的 BPF hook，按[业务连接宽限等待](../reference/global.md#关闭)规则执行可选等待，再关闭剩余连接、退役出站运行时、停止 NFQUEUE、停止 DNS controller 和 persistence，并清理 generation 持有的 BPF 状态。普通 TC backend 清理保留固定分配器。随后 listener 和 `daens`/link-pair 所有权离开作用域。
 
 UDP receive-priority 的辅助元数据不可用时，真实 backend 会保留 receive-trace fallback 用的 link 和 map。每个地址族都必须有完整的 enter/exit 对：失败就卸载这一对，不会因此禁用另一个地址族。两个地址族都依赖 `__skb_recv_udp` 上共享的 hook，它失败时两者都不可用。注册时会检查 socket 地址族，所以缺少对应 hook 对的 listener 会报告不可用，而不是在没有证据的情况下静默注册。每个 backend 只尝试一次 fallback，失败或只成功一部分也一样。listener reload 会重新检查原生辅助元数据的支持和注册结果，但不会重试挂接；改了内核或 BTF 支持后需要重启。追踪缺失只影响已经记录的内核路由证据，不改变路由，也不影响 UDP 交付。`cleanup()` 先卸载 ingress hook，join ring consumer，然后在 BPF 对象释放之前 drop `receive_trace`；即使 backend 自己还活着，也会释放这些资源，不等到它的 Drop。普通清理仍保留两个持久化 sequence pin。
 
@@ -116,8 +134,7 @@ UDP 入口在任何可能等待的校验之前先捕获 initializer epoch。原�
 
 普通 transport 用 `PacketTransport`。原生 handler 包装真实 socket，tunnel 则直接
 实现 packet framing。来源共享协议提交类型化的 source attachment，让多个 endpoint
-view 共用一个 transport receiver；具体包括 VLESS XUDP/Mux.Cool、Hysteria2、TUIC，
-以及所有 `MultiTargetTransport`。控制面不创建 loopback bridge。
+view 共用一个 transport receiver；VLESS XUDP/Mux.Cool、Hysteria2 和 TUIC 也使用同一个 `MultiTargetTransport` 接口。控制面不创建 loopback bridge。
 
 Endpoint 创建是事务性的：
 
@@ -152,7 +169,7 @@ token、generation、terminal transition 和五元组 retirement fence。
 支受 feature gate 限制。Hy2/TUIC 经有界重组保留真实来源；它们的 QUIC send guard
 在 source gate admission 之后开始，并由 driver 保留到最终 I/O 结果分类完成。
 
-每个透明 socket 在一次 readiness 轮次里通过 `recvmmsg` 最多收八个 datagram。每个 slot 独立保留 ORIGDST、PKTINFO 和逐报文 `SO_MARK` 元数据；packet 保持内核顺序，某条元数据异常时也只丢弃对应的 slot。队列排空后，下一次唤醒先用一个 slot；如果读取满载，就立刻恢复八 slot 的 batch，省掉稀疏流量上的准备开销。这个上限把调度公平性和 payload 存储限制在每 socket 512 KiB；现在每个地址族四个 socket，双栈全开时共 4 MiB。listener 循环只做校验、预留和入队，从不等待 `PacketTransport` I/O。Endpoint driver 持有全部 transport 调用。首次发送和稳态发送都用 transport 的 deadline：默认五秒，QUIC 用从路径 SRTT 派生的 deadline。超时或失败可能发生在部分数据已被接受之后，所以 datagram 不重放；单包拥塞可以丢掉这个包继续，终止性失败则结束受影响的流或 source。
+每个透明 socket 在一次 readiness 轮次里通过 `recvmmsg` 最多收八个 datagram。每个 slot 独立保留 ORIGDST、PKTINFO 和逐报文 `SO_MARK` 元数据；packet 保持内核顺序，某条元数据异常时也只丢弃对应的 slot。队列排空后，下一次唤醒先用一个 slot；这个单 slot 探测收到任意 datagram，或一次收到多个 datagram 时，就恢复八 slot 的 batch，避免稀疏流量的准备开销。这个上限把调度公平性和 payload 存储限制在每 socket 512 KiB；两个地址族各四个 socket，双栈全开时共 8 个 socket、4 MiB。listener 循环只做校验、预留和入队，从不等待 `PacketTransport` I/O。Endpoint driver 持有全部 transport 调用。首次发送和稳态发送都用 transport 的 deadline：默认五秒，QUIC 用从路径 SRTT 派生的 deadline。超时或失败可能发生在部分数据已被接受之后，所以 datagram 不重放；单包拥塞可以丢掉这个包继续，终止性失败则结束受影响的流或 source。
 
 SOCKS5 UDP 在整个 source association 生命周期内保持 TCP `UDP ASSOCIATE` 控制流；控制流 EOF 或意外的控制数据都算 association 失败。它的 connected UDP socket 向服务器物理 `BND.ADDR` 中继发送；回复是域名就解析，地址未指定就换成控制连接对端的 IP。每个 header 写入自己的目的地，每个应答返回头部里的真实来源，域名来源只投影成捕获到的名称和端口。`PacketTransport::relay_addr()` 是第一个目的地，所以 SOCKS relay 自己不会被误认成远端 peer。
 
@@ -191,20 +208,21 @@ NFQUEUE 入口由 `PendingUdpVerdicts` 持有 token/generation、phase、FIFO ve
 | 已接受 TCP 流 | 16,384 | 每个 6 = 98,304 |
 | 保留 TCP pool | 2048 | 每个 1 = 2048 |
 | 临时出站 dial | 1024 | 每个 1 = 1024 |
-| DNS 自有 socket | 256 | 每 socket 1 个额度；endpoint 网络 bootstrap 按单族或双栈预留 1 或 2 个额度，原始代理节点的 resolver socket 不计入，见 [DNS admission](./dns.md#解析管线) |
+| DNS 自有 socket | 256 | 每 socket 一个额度；endpoint 网络 bootstrap 预留两个，原始代理节点的 resolver socket 不计入，见 [DNS admission](./dns.md#解析管线) |
 | VLESS 物理 carrier | 8192 | 每个 1 = 8192 |
 | UDP endpoint | 32,768 | 每个 10 = 327,680 |
 | **合计** |  | **437,760** |
 
-一个 UDP endpoint 的记账包括这些：relay socket、可能存在的 SOCKS5 控制流、自己的
-anyfrom reply socket，以及进程级外来池里的一份；每个 endpoint 容量共八个回复
-socket。一个 TCP 流按 accepted/outbound socket，加上两组各含两个 FD 的 splice
-pipe 记账。更小的限制用同样的饱和分区；VLESS carrier 算出来是零时就保持零。
+一个 UDP endpoint 的记账包括 relay socket、可能存在的 SOCKS5 控制流，以及每
+endpoint 容量八个回复 socket：自己的 eager 主回复 socket，加上整个 pool 共享的
+外来回复缓存中最多七个。一个 TCP 流按 accepted/outbound socket，加上两组各含两个
+FD 的 splice pipe 记账。更小的限制用同样的饱和分区；VLESS carrier 算出来是零时
+就保持零。
 
-启动时还会把 UDP endpoint 限制在 `MemTotal` 的四分之一以内，每个 endpoint 按 64 KiB
+启动时还会把 UDP endpoint 限制在有效内存（`MemTotal` 与当前进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 中的较小值）的四分之一以内，每个 endpoint 按 64 KiB
 算：2 GiB 主机是 8,192，8 GiB 及以上到 32,768 的硬上限。实测一个 Shadowsocks 共
 享 source 约占 35 KiB，每多一个目的地约 11 KiB，所以这份预算给每流状态更多的
-transport 留了余量。不读 cgroup 的内存限制。
+transport 留了余量。同一份有效内存输入也驱动 `dns_udp_queries`、`wireguard_memory` 与 XDP/TUN capture 内存预算：`(有效内存 / 8).clamp(384 MiB, 4 GiB)`，并以 `max(有效内存 / 2, 64 MiB)` 和有效内存本身为上限；无法读取时取 `384 MiB`。
 
 进程 VLESS-carrier 的 semaphore 由 traffic generation 和 DNS runtime fork 共享。
 carrier 在 actual I/O 的 provisional、active、draining 和 idle 状态下一直持有
@@ -212,10 +230,10 @@ permit，直到 task teardown 才释放。物理 FD 的权威上限是这个进�
 pool limit 的总和。耗尽时返回类型化的 local capacity rejection，不影响节点
 health 或 Score。
 
-其余 descriptor headroom 是有意不分配的：`RLIMIT_NOFILE` 高，不代表内存或调度能
-力一样多。TCP 从描述符导出的 floor 起步，封顶 16,384 个流。它可以借用空闲的非
-TCP headroom，但要留一半作为 burst reserve，并且不超过 floor 的两倍。已有流不会
-被切断，固定 reserve 留给控制面 FD。
+其余 descriptor headroom 是有意不分配的：`RLIMIT_NOFILE` 高，不能证明内存或调度能
+力同样充足。TCP 从描述符导出的 floor 起步，封顶 16,384 个流。它可以借用空闲的非
+TCP headroom，但要保留非 TCP 预算的一半作为 burst reserve，并且不超过 floor 的两倍。
+已有流不会被切断，固定 reserve 留给控制面 FD。
 
 各 admission 上限彼此独立：
 
@@ -224,7 +242,7 @@ TCP headroom，但要留一半作为 burst reserve，并且不超过 floor 的�
 | TCP 流 permit | 描述符导出的 floor，加上对观测到的 idle non-TCP headroom 的有界借用 |
 | VLESS 物理 carrier | 启动时固定的 `min(after_dns / 8, 8192)` 进程 gate |
 | 冷 non-DNS UDP slow path | `min(udp_endpoints, 256)` |
-| UDP DNS 客户端生命周期 | 进程级 `min(1536, MemTotal / 4 / 256 KiB)`，跨 reload 共用 |
+| UDP DNS 客户端生命周期 | 进程级 `min(1536, 有效内存 / 4 / 256 KiB)`，跨 reload 共用 |
 | 所有 controller DNS 查询生命周期 | 每个 generation 2,048，TCP 与 UDP 共用 |
 | DNS 自有 socket / endpoint 网络 bootstrap | 独立描述符分区支持的进程 gate，最多 256 个额度，跨 reload 共享 |
 | DNS 代理 stream / 非原始 UDP 的 packet 准备 | 不超过 DNS socket 上限的进程级保守逻辑 lease；不是所有代理 FD 的总上限 |
@@ -252,7 +270,7 @@ copy pump 在读取新输入之前，先 flush 嗅探或协议设置阶段已经
 释放缓冲区；空闲和小流量连接稳定在 16 KiB，而非 128 KiB。应用不必再发一个
 请求，也不必关闭连接，才能把当前请求送出去。
 
-用户态复制中继从任一源首次返回 EOF 时启动 30 秒空闲计时，涵盖最后一次刷新和写端半关闭。中继每 100 毫秒采样复制进度，但用单调时钟计算空闲时长。如果任务直到期限过后才再次获得调度，这次轮询就结束排空，除非观察到新的非空读取或目的端新接受的字节。这两种进展都会续期；传输层在刷新过程中自行发送数据不会续期。到期时只统计目的端已接受的字节，清理不再等待正常关闭。原生 `splice` 的半关闭和空闲排空策略不变。
+用户态复制中继从任一源首次返回 EOF 时启动 30 秒空闲计时，涵盖最后一次刷新和写端半关闭。中继每 100 毫秒采样复制进度，但用单调时钟计算空闲时长。如果任务直到期限过后才再次获得调度，这次轮询就结束排空，除非观察到新的非空读取或目的端新接受的字节。这两种进展都会续期；传输层在刷新过程中自行发送数据不会续期。到期时只统计目的端已接受的字节，清理不再等待正常关闭。原生 `splice` 在半关闭后用同一时钟计时，只有仍在传输的方向向目的套接字成功写入新字节才会续期。
 
 客户端不发 FIN 或 RST 就消失的情况，另外单独限制：TPROXY TCP listener 启用 TCP keepalive，空闲 3600 秒、间隔 15 秒、探测 4 次，accepted socket 继承这套设置。静默客户端大约一小时后结束它的 relay；仍在线的空闲客户端会应答探测，所以长时间空闲的连接保持打开。这种情况报成客户端侧的 `TimedOut`；内核有待处理的 ICMP/ARP 软错误时，则是 `HostUnreachable` 或 `NetworkUnreachable`。两种都按取消结算 Score。
 
@@ -273,6 +291,8 @@ NFQUEUE 冷 cell 重建会在同一个读锁 guard 内保留 conn-state 快照�
 TLS 或协议封装的流走 `relay_auto` 的用户态复制路径；进入 Direct 模式的 Vision 可以把底层 socket 交给同一套双向 `splice` 引擎。UDP 走 `UdpEndpointPool`。
 
 ## Reload 与运行时 generation
+
+`NetworkChanged` 在 ECS 探测前使已捕获池的 bootstrap 地址失效，在 reload 锁内再次使现役池失效，覆盖重试和拒绝重配，但不清业务答案。嵌入式网络刷新先失效再等待出站退役。传输排空也在等待构建任务与空闲前失效。递增池内代号即可在 O(1) 时间同时隔离正地址和在途解析，旧表由数据路径回收。新池不继承旧租约的结果。
 
 SIGHUP 为每次尝试单独收集诊断。不管加载和配置校验成功与否，warning 都只报一次；被拒绝的尝试会另外报一次脱敏后的原因，不进入运行时发布流程。报告这次的诊断不会替换当前运行时状态，也不会新增最近失败尝试的缓存。
 
@@ -297,10 +317,10 @@ SIGHUP 为每次尝试单独收集诊断。不管加载和配置校验成功与�
    赖另一个 coordinator 的 retention-reconciliation 等待；coordinator 退出之前，
    仍会 abort 并 join 自己派发的子任务。QUIC warm 释放和终止关闭在 client 槽位上
    串行，即使没启用原生任务所有权也一样；取消释放不会提前清空槽位，终止关闭仍能
-   拿到 client。
+   取得 client。
 5. 开放 pending admission，最后重开 NFQUEUE。规则派生 feature bit 存在 policy descriptor 中，不再单独发布到静态 flag map。
 
-`control/reload/transaction.rs` 在候选准备和提交之外持有 `reload_lock`。新 generation 发布时，依次取得 `router` → `config` → `datapath_flags.publication()`，这一项只在原生显式源激活时取，然后是 `ebpf`；随后是 DNS projection-publication guard → `group_manager` → `outbound_id_map` → `active_routing_plan` → `runtime_registry`。在这些 guard 内，provider 的 DNS publication guard 会等到 backend staging 完成后再取，紧挨着 registry 权限替换之前，并一直持有到原来的 DNS pointer 提交点。所以 backend staging 不再占着 provider admission 锁，而 registry 转移、回调安装和 Score 权限发布仍会阻止新的旧 generation DNS admission。原生 no-op 激活取 `config` → flags publication → `ebpf`，不替换 Router。`mode.rs` 的独立 mode/fence 更新按 flags mutex → `ebpf` 取锁；`reset_for_activation` 不会重新取这两个锁，也不 await。NFQUEUE fence/reopen 在 router/config 发布 guard 之外运行。这里只是记录现有的锁边，不代表允许新增锁边；改动仍要遵守 CONTRIBUTING §2/§11 和人工审查。
+`control/reload/transaction.rs` 在候选准备和提交之外持有 `reload_lock`。新 generation 发布时，依次取得 `router` → `config` → `datapath_flags.publication()`，这一项只在原生显式源激活时取，然后是 `ebpf`；随后是 DNS projection-publication guard → `group_manager` → `outbound_id_map` → `active_routing_plan` → `runtime_registry`。在这些 guard 内，provider 的 DNS publication guard 会等到 backend staging 完成后再取，紧挨着 registry 权限替换之前，并一直持有到原来的 DNS pointer 提交点。所以 backend staging 不再占着 provider admission 锁，而 registry 转移、回调安装和 Score 权限发布仍会阻止新的旧 generation DNS admission。原生 no-op 激活取 `config` → flags publication → `ebpf`，不替换 Router。`mode.rs` 的独立 mode/fence 更新按 flags mutex → `ebpf` 取锁；`reset_for_activation` 不会重新取这两个锁，也不 await。NFQUEUE fence/reopen 在 router/config 发布 guard 之外运行。这里只记录现有的锁边，不授予新增锁边的许可；改动仍要遵守 CONTRIBUTING §2/§11 和人工审查。
 
 已发布或待发布的组只要含有 `exit`，Rust 接口 `reload_group_manager()` 就会拒绝单独重建。请把候选配置直接传给 `reload_runtime_config`，或使用 SIGHUP，不要先覆盖运行中的配置。完整事务同时发布组健康状态与 DNS；已接纳的 DNS 查询继续使用原来的一代。
 
@@ -331,8 +351,9 @@ Selector 和 UDP warm 的所有权仍绑定 generation，见[预热所有权](./
 | 区域 | 需要重启的字段 |
 | --- | --- |
 | listener/数据路径 | `global.tproxy_port`、`global.tproxy_mark`、`global.tproxy_port_protect`、`global.pprof_port`、`global.so_mark_from_dae`、`global.lan_interface`、`global.wan_interface`、`global.auto_config_kernel_parameter` |
-| 进程状态 | `global.log_level`、`global.data_dir`、`global.store_subscribe` |
-| DNS listener | `dns.bind` endpoint 或 transport 的语义变更 |
+| 捕获设备 | backend、完整规范 TUN setup（全部 `tun` 值）、XDP interface/zone、有效 XSK 模式、有效 worker 数和有效 DNS projection；轮询策略/校准仍按独立合同可重载 |
+| 进程状态 | `global.log_level`、`global.log_file`（解析后的目标）、`global.data_dir`、`global.store_subscribe`、`global.syslog_addr`、`global.syslog_dns_enabled`、`global.syslog_cee_enabled`、`global.syslog_hostname`、`global.syslog_app_name` |
+| DNS listener | `dns.bind` endpoint 或 transport 的语义变更，或有效的 `dns.cache.size` |
 | Clash API | `experimental.clash_api.external_controller`、`external_ui`、`secret`、`default_mode`；生效的 `assets.ui.url` 和 `assets.ui.route` |
 | 原生 API | 任意 `experimental.native_api` 变更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route`；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
 | 持久化 | `experimental.cache_file.enabled`、`store_dns` |
@@ -340,6 +361,8 @@ Selector 和 UDP warm 的所有权仍绑定 generation，见[预热所有权](./
 | 健康检查与 TLS | `global.check_interval`、生效的第一个 `global.tcp_check_url`、启用 HTTP 检查时的 `global.tcp_check_http_method`、选中的 `global.udp_check_dns` 目标，或原生 TLS/uTLS 模式切换（参见[健康检查 reload 语义](../reference/global.md#reload-健康检查与-tls-模式)） |
 
 UI 和 geodata 的生效设置里，包含从 `assets.route` 继承来的值。如果这个默认出口的变更影响到启动阶段持有的任一下载出口，就需要重启。`assets.subscription` 的默认值和订阅条目设置交给订阅协调处理。
+
+TUN startup、SIGHUP 和 native offline/save 共用 runtime-policy validator。`same_device_setup` 比较 backend、整个规范 `TunConfig`（含 `host_facts` 和 `queues`）以及 XDP 的有效 setup；有效变化需重启。省略与显式 false 等价，MTU 省略与 1500 也等价。策略更新保留 FD 与 scope；拒绝候选保留活动 generation。`dns.bind` 语义变化仍需重启。
 
 旧值和新值都能解析时，`dns.bind` 的语义比较用的是解析后的 bind endpoint，所以只是拼写不同、实际描述同一个 endpoint 的变更不会强制重启。
 
@@ -371,11 +394,11 @@ UI 和 geodata 的生效设置里，包含从 `assets.route` 继承来的值。�
 
 ## 原生观测 API
 
-`native-api` 是独立且需要显式编译的 feature，用 `--features native-api` 或 `native-ui` 构建；full 和 `-native-api` 的发布产物也包含它。它提供一个默认关闭的 listener，启用后在控制面 admission 之前绑定。可选的 phase watch 只在 admission 开放后才报 running，在关闭 fence 之前报 draining；现有的 health handle 可以把 running 细化为 degraded。读取 generation 和 health 期间会保留 config 发布屏障，但不改变发布锁序。HTTP 可用并不代表数据面健康。
+`native-api` 是独立且需要显式编译的 feature，用 `--features native-api` 或 `native-ui` 构建；full 和 `-native-api` 的发布产物也包含它。它提供一个默认关闭的 listener，启用后在控制面 admission 之前绑定。可选的 phase watch 只在 admission 开放后才报 running，在关闭 fence 之前报 draining；现有的 health handle 可以把 running 细化为 degraded。读取 generation 和 health 期间会保留 config 发布屏障，但不改变发布锁序。HTTP 可达只说明 listener 在运行，数据面健康由 datapath 与观察结果决定。
 
 `native_api/server.rs` 完整持有 listener、64 连接的 JoinSet、唯一的一秒 sampler 和 native tracker consumer，直到关闭时 join。header 预算五秒。30 秒读空闲期限只在这条连接没有进行中的请求时生效；请求从 body 结束算到响应完成都算进行中。停滞的写入另有独立的 30 秒期限；健康 SSE 和慢 handler 可以超过 30 秒。accept 出错时记日志后重试，EMFILE、ENFILE、ENOBUFS、ENOMEM 退避 100 ms；连接任务失败只记日志，不终止 server。HTTP 关闭共享五秒 grace，然后等已通过 admission 的真实阻塞凭据任务结束。
 
-`crate::observe` 拥有进程身份和引擎侧的有界存储，独立于客户端；`observe.rs` 里的 `Observation`、flows、rules、catalog 身份和 `DnsRecorder` 都属于它。`native_api` 只负责 HTTP 投影。没有启用 `native-api` 时，观测 hook 会编译成零开销的 inert 替身。TCP/UDP/DNS 的 producer 在真实执行点捕获不可变的来源证据，已接受的发布在既有屏障下发出 generation 事件。逐流完整性描述的是已捕获的执行进度，与生命周期和总体覆盖无关；native-only 的 final handoff 不会重复生成旧的选路证据，也不声称完整的内核透明观测。日志直接捕获审查过的结构化安全字段，不转发 Clash 的格式化输出；`/events` 和 `/logs` 的续传都是 ready → replay → live。
+`crate::observe` 拥有进程身份和引擎侧的有界存储，独立于客户端；`observe.rs` 里的 `Observation`、flows、rules、catalog 身份和 `DnsRecorder` 都属于它。`native_api` 只负责 HTTP 投影。观测 hook 在所有构建中都会编译；是否记录取决于是否挂载了 recorder，与 `native-api` feature 无关。TCP/UDP/DNS 的 producer 在真实执行点捕获不可变的来源证据，已接受的发布在既有屏障下发出 generation 事件。逐流完整性描述的是已捕获的执行进度，与生命周期和总体覆盖无关；native-only 的 final handoff 不会重复生成旧的选路证据，也不声称完整的内核透明观测。日志直接捕获审查过的结构化安全字段，不转发 Clash 的格式化输出；`/events` 和 `/logs` 的续传都是 ready → replay → live。
 
 `native_api/handlers.rs` 为每个资源只注册一份方法分派；共用安全边界仍先于方法和资源校验执行。`observe/flows/record.rs` 持有类型化摘要、输入及证据步骤，留存预算计入实际持有的堆容量、snapshot 与有界内核字典预留，JSON 只在 wire 边界投影。核心生命周期与模式命令返回类型化结果，而不是 HTTP 错误或 JSON。
 
@@ -393,7 +416,7 @@ UI 和 geodata 的生效设置里，包含从 `assets.route` 继承来的值。�
 
 TCP copy 成功读取与 splice 成功写入实时累加既有逐出站 atomics；成功接受的嗅探前缀仅计一次，部分写失败也保留已写字节。Relay 关闭或取消不再次累加总量。既有统计与原生采样共用这些计数，UDP 原逐包语义不变。Wire 契约、上限与未知字段见 [API 参考](../reference/api.md#原生-api)。
 
-出站读取保留共用计数的 `kind/name` 与完整 UInt64，reload 不重置计数生命周期。`telemetry.rs` 复用唯一的一秒 sampler（Skip），无客户端也保留各 600 点/600 秒的流量与内存历史。关闭对应记录开关并重启后释放缓冲，不插值或补零。内存读取实际 RSS/cgroup v2 文件，未知值为 null，未实现 kernel memory 核算。
+出站读取保留共用计数的 `kind/name` 与完整 UInt64，reload 不重置计数生命周期。`telemetry.rs` 复用唯一的一秒 sampler（Skip），无客户端也保留最多 3600 点/3600 秒的流量历史与 600 点/600 秒的内存历史。关闭对应记录开关并重启后释放缓冲，不插值或补零。内存读取实际 RSS/cgroup v2 文件，未知值为 null，未实现 kernel memory 核算。
 
 `configuration/accepted.rs` 持有启动捕获的 `.dae` accepted 源及发布 fence，`native_api/config.rs` 只投影权限与 HTTP。原生协调器在读盘前串行化 API 写入和 SIGHUP 加载，`configuration::Activation` 为 native 与 nonnative 调用方共用 reload、reply、订阅 reconciliation 链。HTTP 断开不取消 daemon-owned 任务，同 scope/key/body 重放共用结果；PUT 的 202 仅代表耐久写入且真实 reload 已排队。外部编辑器仍可能在最后检查与 rename 间 race，rename 后目录 fsync 失败必须报告已写但耐久性未确认，不能称为回滚。
 
@@ -402,6 +425,10 @@ TCP copy 成功读取与 splice 成功写入实时累加既有逐出站 atomics�
 Accepted 源在真实 no-op 或 commit 时随原有 config 发布屏障更新，遵循上述包含 datapath flags publication 的锁序及订阅 revision fence。拒绝 reload 保留旧快照/generation 但不回滚已写文件；提交后 degraded 保留新快照/generation 并令 operation 失败。API operation 的真实结果投影到 GET、`runtime.last_reload` 与 `operation.updated`，SIGHUP 本身不创建 API operation。注释变更可更新 source hash/config revision 而不推进 runtime generation，有效组成员变更影响 revision，健康变化不影响。
 
 Selector 写入由同一 `control/reload` owner 序列化，TCP/UDP 分开保存，both 原子发布；Clash 写 both、读 TCP 投影。精确连接关闭绑定 TCP UUID 或 UDP token/generation/source view，等待实际 transport 与 backend/driver 退役，而非只删除 tracker 记录。同一 owner 的重复关闭共用完成结果与失败，不存在或已被替换的 owner 才是 Gone。组中断按捕获的组路径与网络关闭旧 owner，在同步 guard 外等待。组 PATCH 使用 parser span 和原源码协调器，写前及 reload lock 下都检查 accepted revision，独立检查 hash 与依赖。Provider 并发发布可使已写文件不能激活，必须保留 written/committed 区分。自动策略的分网络 pin/clear 已开放，pin 成员只属于当前 GroupManager。
+
+Selector 在 reload guard 内捕获发布 revision、选择结果和精确连接 owner，随后先
+释放该 guard，再等待 transport/driver 关闭完成。control command 仍保持串行并
+报告其捕获结果；不能让 CQ 持有的关闭等待同时占住退出所需的发布锁。
 
 主文件创建/删除复用相同协调器、parser span、revision fence 与 reload reply，但等真实激活后才返回 201/200。订阅 supervisor 持有绑定身份的初次拉取延迟，所有离线 admission 都携带这些排除项和有效运行时数据目录。Geodata 先暂存并验证所有资产，再经 FD 相对替换；临时不可变 `SourceUpdate.geo_sources` 同时进入 reload 的两条路径，发布后不再由 accepted 源元数据保留。Router/DnsRouter 保留实际加载字节的元数据，观测按 router-before-config 锁序且不重读磁盘；部分文件替换与提交后 degraded 如实报告，不承诺回滚。
 
@@ -419,7 +446,7 @@ Native cold/warm HTTP probe 与 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 显式激活已提交 routing/config 后，若 backend mode 重置失败，保留先前 mode/source，但设置已恢复配置值。事务报告 committed-degraded 并关闭 admission，operation 失败。这不表示 mode 已重置为 Rule，也不表示旧配置仍 active。
 
-原生 mode 资源暂缓提供：固定 PUT 契约无法表达生命周期冲突，也无法表达 owner/backend 不可用；同一 capability 覆盖读写，所以 GET/HEAD/PUT 均返回 `404 capability_not_supported`。内部临时模式、Clash 控制与上述激活 reset 不受影响。
+原生 `GET/PUT /api/v1/x-honk/runtime/mode` 通过共享的 `DatapathFlagsHandle` 读写 `rule`/`direct`/`global` 与带类型目标（含无 `clash-api` 构建），并明确返回 `404`/`409`/`422`/`503` 失败状态。
 
 ### 终止所有权
 
@@ -427,7 +454,9 @@ Native cold/warm HTTP probe 与 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 网络维护任务属于 `RuntimeEpoch`。延迟缓存 writer 属于进程，仅在终止关闭时 join。
 
-已开始的阻塞工作无法靠取消 async waiter 停止，持有它的 owner 必须等待实际 join。通用清理/join 阶段使用十秒 `STAGE_TIMEOUT`，超时的 async task 会被 abort，teardown 报告失败。`control/cache.rs::StateTick` 是例外：十秒后记录 warning 并继续 join 实际维护任务及在途阻塞 SQLite 写入，不 abort。取消这次等待时，handle 仍留在 owner 中，可再次等待；owner 被 Drop 时只发出停止信号，外层 task 继续持有阻塞写入。因此总关闭时间没有严格十秒上限。TCP 连接任务 panic 时记录日志并回收，不停止引擎。关闭时可选的[业务连接宽限等待](../reference/global.md#关闭)在 joined teardown 之前执行。
+TUN 在原 packet supervisor 返回真实 joined plane/result 前保留 FD、driver、watcher 与 blackhole containment；abort/drain 前先撤销 capture route。正常确认 stop 先删除 P+4，再清其余自有路由资源与 receipt；失败或清理不明时保留 guard/rule/receipt 并报告失败。Driver Drop 仅归还驱动权，不确认 join 或 netlink 删除；取消后仍须保留原 runtime 执行清理。见 [TUN 停止与失败保留](./datapath.md#停止与失败保留)。
+
+已开始的阻塞工作无法靠取消 async waiter 停止，持有它的 owner 必须等待实际 join。通用清理/join 阶段使用十秒 `STAGE_TIMEOUT`，超时的 async task 会被 abort，teardown 报告失败。`control/cache.rs::StateTick` 是例外：十秒后记录 warning 并继续 join 实际维护任务及在途阻塞 SQLite 写入，不 abort。取消这次等待时，handle 仍留在 owner 中，可再次等待；owner 被 Drop 时只发出停止信号，外层 task 继续持有阻塞写入。因此总关闭时间没有严格十秒上限。TCP 连接任务 panic 时记录日志并回收，不停止引擎。Mock 模式的操作成功不能证明真实内核转发正确。关闭时可选的[业务连接宽限等待](../reference/global.md#关闭)在 joined teardown 之前执行。
 
 健康检查 owner 也会在五秒 drain deadline 后继续等待实际 drain（包括其阻塞解析任务），再返回 deadline 错误。若后续清理发现子任务失败，该失败优先于 deadline 错误。
 

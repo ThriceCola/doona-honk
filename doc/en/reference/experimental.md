@@ -41,9 +41,11 @@ Every effective key in `native_api`, `clash_api` and `cache_file` is startup-own
 
 ### `udp_nfqueue`
 
-`udp_nfqueue { enabled: ... }` is deprecated; set `global.nfqueue_enable` instead. Dae and structured loaders still accept the section and print a migration warning. They read its `enabled` value for `global.nfqueue_enable` only when the global key is absent. `enabled` takes a boolean and defaults to `false`, so an empty `udp_nfqueue {}` disables NFQUEUE. Delete the section to keep the global setting, which defaults to `true`.
+`experimental.udp_nfqueue.enabled` is deprecated and emits a migration warning. On TC, the global key wins; without it the old `enabled` value applies (false for an empty legacy block). Omit both to keep the TC default of true.
 
-The global key wins in this example, so NFQUEUE stays off:
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+
+With TC (no `datapath` here), the global key wins, so NFQUEUE stays off:
 
 ```dae
 global {
@@ -77,7 +79,7 @@ Boolean keys take `true` or `false`; the loader also accepts `yes`/`no`, `1`/`0`
 | `allowed_hosts` | `Omitted` | Additional HTTP Host authorities accepted. See [`native_api.allowed_hosts`](#native_apiallowed_hosts). |
 | `ui` | `""` | Local dashboard directory or embedded assets. See [`native_api.ui`](#native_apiui). |
 | `record_flows` | `true` | Permit bounded userspace flow recording under flow diagnostic demand or an explicit runtime pin. |
-| `record_traffic` | `true` | Keep up to 600 traffic samples for 600 seconds, even without clients. |
+| `record_traffic` | `true` | Keep up to 3600 traffic samples for 3600 seconds (1 hour), even without clients. |
 | `record_memory` | `true` | Keep up to 600 memory samples for 600 seconds, even without clients. |
 | `record_logs` | `true` | Permit up to 512 structured logs for 60 seconds under an admitted `/logs` SSE demand or an explicit runtime pin. |
 | `record_dns_log` | `true` | Permit client DNS history under a successful `/dns/log` GET or an explicit runtime pin, bounded to 512 records and 8 MiB. |
@@ -101,7 +103,7 @@ A static bearer token for the native listener, independent of the Clash credenti
 
 Native API responses mask this value and `clash_api.secret` by value. A value shorter than 8 bytes is not masked and is reported at startup.
 
-Use an unpredictable token of at least 16 bytes. In token mode, an enabled non-loopback listener emits one WARN at startup activation and at each accepted configuration reactivation when the secret is shorter than 16 bytes; a wildcard binding counts as non-loopback. The WARN records only the structured `listen` and `secret_length` fields, never the secret, and does not reject the configuration. Loopback-only listeners and password mode do not emit this advisory. It is separate from the masking warning above.
+Use an unpredictable token of at least 16 bytes. In token mode, an enabled non-loopback listener emits one WARN at startup activation when the secret is shorter than 16 bytes; a wildcard binding counts as non-loopback. Each accepted configuration reactivation emits it again. The WARN records only the structured `listen` and `secret_length` fields, never the secret, and does not reject the configuration. Loopback-only listeners and password mode do not emit this advisory. It is separate from the masking warning above.
 
 ### `native_api.password_auth`
 
@@ -197,25 +199,27 @@ To serve the UI from a single binary, use a full release build. Alternatively, b
 
 ### Geodata sources
 
-An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and content encoding are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS. `assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
+An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. honk rejects userinfo, fragments, redirects and content encoding. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
+
+`assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
 
 Geodata download URLs and routes belong to [`assets.geodata`](./assets.md). The former `native_api` keys are still accepted, with a warning for each, and the assets reference lists the replacement for each one.
 
 ### Shared sampling and optional history
 
-Traffic and memory histories share the one-second sampler. A missing sample stays a gap or a null; honk neither zero-fills nor interpolates it. A memory reading is the process RSS and available cgroup-v2 data, not kernel accounting. The histories live in memory only and are cleared on restart.
+Traffic and memory histories share the one-second sampler. A missing sample stays a gap or a null; honk neither zero-fills nor interpolates it. A memory reading combines process RSS, available cgroup-v2 data, and `kernel.ebpf_bytes`. `kernel.ebpf_bytes` is the memlock the kernel charges to this process's own BPF maps and programs, once per kernel object. The histories live in memory only; honk clears them on restart.
 
 `record_flows: false` prohibits flow recording, including explicit runtime pins. `record_logs: false` prohibits log capture, and `record_dns_log: false` prohibits DNS history. `record_traffic: false` and `record_memory: false` disable that history and release its buffer on restart. Live counters, runtime readings, outbound readings, memory readings, console logging and Clash logging stay available.
 
 Automatic flow, log and DNS-log capture each have their own 60-second grace. Ordinary events enable event capture only. A successful flow read or an explicit flow-event filter enables flow capture. `/logs` SSE enables log capture, and a successful `/dns/log` GET enables DNS-log capture. Other API requests, validation, failed GETs and HEAD never enable diagnostic capture; runtime On/Off and configuration prohibitions follow the [recorded userspace flows](./api.md#recorded-userspace-flows) contract.
 
-`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level, but cannot enable a disabled recorder. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured values, and a provider or network refresh preserves the overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
+`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level (without enabling a disabled recorder), and can persist `geodata` sources and `subscriptions.auto_update` in the state db for authenticated callers. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured transient values (leaving persisted settings intact), and a provider or network refresh preserves all overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
 
 ### Configuration management trust boundary
 
 Configuration metadata, validation and reload operations require a genuine `.dae` source snapshot captured at startup. Programmatic configs and compatibility serde loaders do not supply one.
 
-- Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same data as bearer-authenticated requests.
+- Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same masked data as bearer-authenticated requests, except that `GET /api/v1/x-honk/config/export?kind=archive` requires an authenticated credential whenever any listener secret exists.
 - Credential-bearing sources stay read-only and retain original-byte hashes.
 - Source `path` stays entry-directory-relative; `absolute_path` exposes the canonical absolute path.
 - To make the main source editable, move credentials to a dedicated read-only include locally, then restart. The API cannot change or move API credentials, or alter native settings; both require a local edit and restart.
@@ -306,7 +310,7 @@ With the native API enabled, both APIs share one transient mode owner. It does n
 
 `enabled` selects which runtime-cache tables the state db keeps. Omitting the key keeps Selector choices and delay samples; `true` also keeps the Clash mode and GLOBAL selection and allows `store_dns`; `false` keeps no runtime state.
 
-Upgrade note: set `enabled: true` to keep the Clash mode and GLOBAL selection, and `store_dns: true` separately to keep DNS answers. Explicit `false` disables these runtime-cache stores. It does not affect configuration, credential or subscription storage.
+Upgrade note: set `enabled: true` to keep the Clash mode and GLOBAL selection, and `store_dns: true` separately to keep DNS answers. Explicit `false` disables these runtime-cache stores. It does not affect configuration, credential, subscription or native hourly traffic-usage storage.
 
 ```dae
 experimental {
@@ -368,7 +372,7 @@ The state db file is capped at 112 MiB. Cache writes keep 24 MiB of it free for 
 
 ### DNS persistence
 
-With `store_dns: true`, each answer is one `dns_answer` row holding an `HDNS` version-2 payload, keyed by the digest of its exact cache key. honk restores a row only while it is unexpired, and only when its key digest, canonical query wire, response wire identity and active DNS policy match. The exact key also preserves the ingress profile, request scope and operation, so an entry is never reused across different DNS contexts. An entry that encodes to more than 4 KiB is not persisted and is counted as `oversize`.
+With `store_dns: true`, each persisted answer is one `dns_answer` row holding an `HDNS` version-3 payload. The row's primary key is the digest of its exact cache key. honk restores a row only while it has not expired. The row's key digest, canonical query wire, response wire identity and active DNS policy must also match. The key stores the active policy digest, resolver cache ID, `asis` destination, canonical query wire and ingress profile. It has no separate request scope or operation field. honk does not persist cached answers without a leaf or entries that encode to more than 4 KiB; it counts the latter as `oversize`.
 
 ### Upgrading from `cache.db`
 

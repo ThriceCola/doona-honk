@@ -29,41 +29,22 @@ impl OutboundKind {
             _ => Self::Node,
         }
     }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Node => "node",
-            Self::Group => "group",
-        }
-    }
-}
-
-#[cfg(feature = "native-api")]
-pub(crate) struct NativeOutboundCounters {
-    pub(crate) name: String,
-    pub(crate) kind: OutboundKind,
-    pub(crate) active_connections: u64,
-    pub(crate) total_connections: u64,
-    pub(crate) upload_bytes: u64,
-    pub(crate) download_bytes: u64,
-    pub(crate) errors: u64,
 }
 
 /// Per-outbound statistics tracked in user-space.
-#[derive(Debug, Clone, Default)]
+#[repr(align(64))]
+#[derive(Debug, Default)]
 pub struct OutboundTracker {
     /// Total connections through this outbound
-    pub total_connections: Arc<AtomicU64>,
+    pub total_connections: AtomicU64,
     /// Active connections currently open
-    pub active_connections: Arc<AtomicU64>,
+    pub active_connections: AtomicU64,
     /// Total bytes transferred (client → proxy)
-    pub tx_bytes: Arc<AtomicU64>,
+    pub tx_bytes: AtomicU64,
     /// Total bytes transferred (proxy → client)
-    pub rx_bytes: Arc<AtomicU64>,
+    pub rx_bytes: AtomicU64,
     /// Failed connection attempts
-    pub errors: Arc<AtomicU64>,
+    pub errors: AtomicU64,
 }
 
 impl OutboundTracker {
@@ -204,6 +185,16 @@ pub struct TcpStatsSnapshot {
     pub limit: u64,
     pub active_flows: u64,
     pub capacity_rejections: u64,
+}
+
+#[cfg(feature = "legacy-tc")]
+pub struct NfqueueServiceSample {
+    pub kernel_queue_depth: u64,
+    pub kernel_dropped: u64,
+    pub kernel_user_dropped: u64,
+    pub held_packets: usize,
+    pub held_peak: usize,
+    pub socket_receive_buffer_bytes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -403,7 +394,7 @@ impl UdpStats {
 /// the guard only balances `active_connections`; explicit error paths remain
 /// responsible for recording errors themselves.
 pub struct ActiveConnectionGuard {
-    tracker: OutboundTracker,
+    tracker: Arc<OutboundTracker>,
 }
 
 impl Drop for ActiveConnectionGuard {
@@ -426,14 +417,917 @@ impl Drop for TcpFlowGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod xdp {
+    use crate::control::udp_endpoint::direct::DirectUdpCounters;
+    use honk_ebpf_common::xdp_gateway::GatewayReason;
+    use honk_netstack::{MemoryBudget, MemoryReservation};
+    use honk_xsk::{GatewayMaps, PortCounters, RingSnapshot, SocketStats, Wakeups};
+    use parking_lot::Mutex;
+    pub(crate) mod wire;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::{io, sync::Arc, time::SystemTime};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub(crate) enum Lifecycle {
+        Starting,
+        Active,
+        Closing,
+        Closed,
+        FailedRetained,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct ProtocolCounts {
+        pub udp: u64,
+        pub tcp: u64,
+        pub fragment: u64,
+        pub other: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct IngressEdges {
+        pub decode_rejected: u64,
+        pub invalid_l3: u64,
+        pub placement_miss: ProtocolCounts,
+        pub local_endpoint: ProtocolCounts,
+        pub handoff_attempted: ProtocolCounts,
+        pub handoff_accepted: ProtocolCounts,
+        pub dispatch_failed: ProtocolCounts,
+        pub rx_would_block: ProtocolCounts,
+        pub rx_out_of_memory: ProtocolCounts,
+        pub mailbox_received: ProtocolCounts,
+        pub mailbox_would_block: ProtocolCounts,
+        pub mailbox_out_of_memory: ProtocolCounts,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct TxEdges {
+        pub emitted: u64,
+        pub published: u64,
+        pub port_would_block: u64,
+        pub scope_credit_exhausted: u64,
+        pub idle: u64,
+        pub burst_empty_or_short_cancelled: u64,
+        pub missing_peer_disposed: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct WaitEdges {
+        pub sleep_aborted: u64,
+        pub service_retry_1ms: u64,
+        pub driver_due: u64,
+        pub driver_deadline_sub_ms: u64,
+        pub driver_deadline_ms_or_more: u64,
+        pub pressure_1s: u64,
+        pub drain_deadline: u64,
+        pub idle_infinite: u64,
+        pub timeout: u64,
+        pub wake_eventfd: u64,
+        pub fd_events: u64,
+        pub eintr: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct WorkerEdges {
+        pub ingress: IngressEdges,
+        pub tx: [TxEdges; 2],
+        pub epoll: WaitEdges,
+        pub direct_udp: Option<DirectUdpCounters>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct PortSample {
+        pub counters: PortCounters,
+        pub wakeups: Wakeups,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct QueueObservation {
+        pub(crate) namespace: u64,
+        pub(crate) attachment: u64,
+        pub(crate) ifindex: u32,
+        pub(crate) queue: u32,
+        pub(crate) zero_copy: bool,
+        pub(crate) ring_capacity: u32,
+        pub(crate) rx_frames: usize,
+        pub(crate) control_frames: usize,
+        pub(crate) bulk_frames: usize,
+        pub(crate) sequence: u64,
+        pub(crate) attempted_at: Option<SystemTime>,
+        pub(crate) succeeded_at: Option<SystemTime>,
+        pub(crate) socket: Option<SocketStats>,
+        pub(crate) errno: Option<i32>,
+        pub(crate) read_errors: u64,
+        pub(crate) rings: Option<RingSnapshot>,
+        pub(crate) port: Option<PortSample>,
+    }
+
+    impl QueueObservation {
+        fn sample(&mut self, at: SystemTime, socket: io::Result<SocketStats>, rings: RingSnapshot) {
+            self.sequence = self.sequence.saturating_add(1);
+            self.attempted_at = Some(at);
+            self.rings = Some(rings);
+            match socket {
+                Ok(socket) => {
+                    self.socket = Some(socket);
+                    self.errno = None;
+                    self.succeeded_at = Some(at);
+                }
+                Err(error) => {
+                    self.socket = None;
+                    self.errno = error.raw_os_error();
+                    self.read_errors = self.read_errors.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum DnsProjectionState {
+        #[default]
+        Disabled,
+        NoDomainRules,
+        Staged,
+        Active,
+        Closed,
+        Fallback(&'static str),
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct DnsObservation {
+        pub(super) state: DnsProjectionState,
+        pub(super) counters: Option<crate::xdp::gateway::dns::GatewayDnsCounters>,
+        pub(super) would_pass: Option<u64>,
+    }
+
+    pub(super) const DNS_DECISIONS: [(&str, GatewayReason); 13] = {
+        use GatewayReason::*;
+        [
+            ("dns_native_pending_capped", DnsNativePendingCapped),
+            ("drop_hold_contention", DropHoldContention),
+            ("drop_hold_unavailable", DropHoldUnavailable),
+            ("drop_native_pending_conflict", DropNativePendingConflict),
+            ("hold_guard_release_failed", HoldGuardReleaseFailed),
+            ("hold_insert_failed", HoldInsertFailed),
+            ("hold_retire_failed", HoldRetireFailed),
+            ("host_direct_tcp_insert_failed", HostDirectTcpInsertFailed),
+            ("host_direct_unrecorded", HostDirectUnrecorded),
+            ("host_late_packet", HostLatePacket),
+            ("host_meta_insert_failed", HostMetaInsertFailed),
+            ("pass_dns_d1", PassDnsD1),
+            ("pass_dns_d1_pending_retry", PassDnsD1PendingRetry),
+        ]
+    };
+
+    #[derive(Debug)]
+    pub(super) struct State {
+        pub(super) lifecycle: Lifecycle,
+        pub(super) changed_at: SystemTime,
+        pub(super) queues: Box<[QueueObservation]>,
+        pub(super) workers: Box<[WorkerEdges]>,
+        pub(super) dns: DnsObservation,
+        pub(super) dns_decisions: Option<[Option<u64>; DNS_DECISIONS.len()]>,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct HandoffCounts {
+        pub(super) packets: AtomicU64,
+        pub(super) bytes: AtomicU64,
+        pub(super) refused: AtomicU64,
+        pub(super) refused_bytes: AtomicU64,
+        pub(super) no_cell: AtomicU64,
+        pub(super) mailbox_full: AtomicU64,
+        pub(super) mailbox_closed: AtomicU64,
+        pub(super) received: AtomicU64,
+        pub(super) close_drained: AtomicU64,
+    }
+
+    pub(crate) enum Handoff {
+        Accepted,
+        NoCell,
+        MailboxFull,
+        MailboxClosed,
+    }
+
+    fn add(counter: &AtomicU64, amount: u64) {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(amount))
+        });
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct Diagnostics {
+        pub(super) state: Mutex<State>,
+        pub(super) handoffs: Box<[[HandoffCounts; 2]]>,
+        pub(super) worker_pressure: [AtomicU64; 3],
+        pub(super) dispatch_dropped: AtomicU64,
+        pub(super) direct_attach_fallback: AtomicU64,
+        pub(super) direct_attach_fallback_failed: AtomicU64,
+        notrack_observed: AtomicBool,
+        _memory: MemoryReservation,
+    }
+
+    impl Diagnostics {
+        pub(crate) fn memory_bytes(workers: u8, count: usize) -> io::Result<usize> {
+            let per_owner = size_of::<[HandoffCounts; 2]>() + size_of::<WorkerEdges>();
+            count
+                .checked_mul(size_of::<QueueObservation>())
+                .and_then(|bytes| bytes.checked_add(usize::from(workers).checked_mul(per_owner)?))
+                .and_then(|bytes| bytes.checked_add(size_of::<Self>() + 2 * size_of::<usize>()))
+                .ok_or_else(|| io::Error::other("XDP diagnostics extent overflow"))
+        }
+
+        pub(crate) fn new(
+            budget: &Arc<MemoryBudget>,
+            workers: u8,
+            count: usize,
+            queues: impl Iterator<Item = QueueObservation>,
+        ) -> io::Result<Arc<Self>> {
+            if workers == 0 {
+                return Err(io::Error::other("missing XDP diagnostic owner"));
+            }
+            let memory = budget
+                .reserve(Self::memory_bytes(workers, count)?)
+                .ok_or_else(|| io::Error::other("XDP diagnostics memory capacity"))?;
+            let mut storage = Vec::with_capacity(count);
+            for queue in queues {
+                if storage.len() == count {
+                    return Err(io::Error::other("XDP diagnostic queue count mismatch"));
+                }
+                storage.push(queue);
+            }
+            if storage.len() != count {
+                return Err(io::Error::other("XDP diagnostic queue count mismatch"));
+            }
+            Ok(Arc::new(Self {
+                state: Mutex::new(State {
+                    lifecycle: Lifecycle::Starting,
+                    changed_at: SystemTime::now(),
+                    queues: storage.into_boxed_slice(),
+                    workers: vec![WorkerEdges::default(); usize::from(workers)].into_boxed_slice(),
+                    dns: DnsObservation::default(),
+                    dns_decisions: None,
+                }),
+                handoffs: (0..workers).map(|_| Default::default()).collect(),
+                worker_pressure: Default::default(),
+                dispatch_dropped: AtomicU64::new(0),
+                direct_attach_fallback: AtomicU64::new(0),
+                direct_attach_fallback_failed: AtomicU64::new(0),
+                notrack_observed: AtomicBool::new(false),
+                _memory: memory,
+            }))
+        }
+
+        pub(crate) fn set_notrack_observed(&self) {
+            self.notrack_observed.store(true, Ordering::Relaxed);
+        }
+
+        #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
+        pub(crate) fn notrack_observed(&self) -> bool {
+            self.notrack_observed.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn dns_state(&self, status: DnsProjectionState) {
+            let mut state = self.state.lock();
+            if state.dns.state != status && state.dns.state != DnsProjectionState::Closed {
+                state.dns = DnsObservation {
+                    state: status,
+                    ..Default::default()
+                };
+                if let DnsProjectionState::Fallback(reason) = status {
+                    tracing::warn!(
+                        reason,
+                        "XDP DNS direct routing unavailable; using static D1 and Endpoint"
+                    );
+                }
+            }
+        }
+
+        pub(crate) fn sample_dns(
+            &self,
+            bank: &Arc<crate::xdp::gateway::dns::GatewayDnsBank>,
+            would_pass: Option<u64>,
+        ) {
+            let counters = bank.stats();
+            let mut state = self.state.lock();
+            if state.dns.state == DnsProjectionState::Active {
+                state.dns.counters = Some(counters);
+                state.dns.would_pass = would_pass;
+            }
+        }
+
+        pub(crate) fn sample_dns_decisions(&self, maps: &GatewayMaps) {
+            self.sample_hold_decisions(
+                maps,
+                maps.reason_count(GatewayReason::HoldInsertFailed).ok(),
+                true,
+            );
+        }
+
+        pub(crate) fn sample_hold_decisions(
+            &self,
+            maps: &GatewayMaps,
+            failures: Option<u64>,
+            coordinated: bool,
+        ) {
+            let counts = DNS_DECISIONS.map(|(_, reason)| match reason {
+                GatewayReason::HoldInsertFailed => failures,
+                _ if coordinated => maps.reason_count(reason).ok(),
+                _ => None,
+            });
+            self.state.lock().dns_decisions = Some(counts);
+        }
+
+        pub(crate) fn sample(
+            &self,
+            index: usize,
+            at: SystemTime,
+            socket: io::Result<SocketStats>,
+            rings: RingSnapshot,
+            port: PortSample,
+        ) {
+            let mut state = self.state.lock();
+            let queue = &mut state.queues[index];
+            queue.sample(at, socket, rings);
+            queue.port = Some(port);
+        }
+
+        pub(crate) fn sample_worker(&self, owner: usize, edges: WorkerEdges) {
+            self.state.lock().workers[owner] = edges;
+        }
+
+        pub(crate) fn sample_worker_pressure(&self, counters: [u64; 3]) {
+            for (counter, value) in self.worker_pressure.iter().zip(counters) {
+                counter.store(value, Ordering::Relaxed);
+            }
+        }
+
+        pub(crate) fn record_dispatch_drop(&self) {
+            add(&self.dispatch_dropped, 1);
+        }
+
+        pub(crate) fn record_worker_handoff(
+            &self,
+            destination: usize,
+            endpoint: bool,
+            bytes: usize,
+            outcome: Handoff,
+        ) {
+            let counts = &self.handoffs[destination][usize::from(endpoint)];
+            let reason = match outcome {
+                Handoff::Accepted => {
+                    add(&counts.packets, 1);
+                    add(&counts.bytes, bytes as u64);
+                    return;
+                }
+                Handoff::NoCell => &counts.no_cell,
+                Handoff::MailboxFull => &counts.mailbox_full,
+                Handoff::MailboxClosed => &counts.mailbox_closed,
+            };
+            add(reason, 1);
+            add(&counts.refused, 1);
+            add(&counts.refused_bytes, bytes as u64);
+        }
+
+        pub(crate) fn record_dequeue(&self, owner: usize, endpoint: bool, closing: bool) {
+            let row = &self.handoffs[owner][usize::from(endpoint)];
+            add(
+                if closing {
+                    &row.close_drained
+                } else {
+                    &row.received
+                },
+                1,
+            );
+        }
+
+        pub(crate) fn lifecycle(&self, lifecycle: Lifecycle) {
+            let mut state = self.state.lock();
+            if !matches!(
+                state.lifecycle,
+                Lifecycle::Closed | Lifecycle::FailedRetained
+            ) {
+                state.lifecycle = lifecycle;
+                state.changed_at = SystemTime::now();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::stats::StatsManager;
+        use serde_json::json;
+
+        fn queue() -> QueueObservation {
+            QueueObservation {
+                namespace: u64::MAX,
+                attachment: 7,
+                ifindex: 3,
+                queue: 1,
+                zero_copy: false,
+                ring_capacity: 256,
+                rx_frames: 256,
+                control_frames: 32,
+                bulk_frames: 256,
+                sequence: 0,
+                attempted_at: None,
+                succeeded_at: None,
+                socket: None,
+                errno: None,
+                read_errors: 0,
+                rings: None,
+                port: None,
+            }
+        }
+
+        #[cfg(all(feature = "clash-api", feature = "native-api"))]
+        #[tokio::test]
+        async fn notrack_observation_reaches_clash_and_both_native_views() -> anyhow::Result<()> {
+            use crate::{
+                clash_api,
+                native_api::{NativeServer, NativeState},
+            };
+            use tokio::net::TcpListener;
+
+            let mut config = honk_config::Config::default();
+            config.global.nfqueue_enable = false;
+            config.experimental.native_api.enabled = true;
+            config.experimental.native_api.secret = "local-test-token".into();
+            config.ensure_builtin_nodes();
+            let mut plane = crate::control::tests::support::control_plane(config);
+            let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
+                "Rule", "Proxy",
+            )));
+            plane.set_mode_state(mode.clone());
+            let flags = plane.ensure_datapath_flags_coordinator()?;
+            let diagnostics =
+                Diagnostics::new(&MemoryBudget::new(1 << 20), 1, 1, [queue()].into_iter())?;
+            let mut edges = WorkerEdges::default();
+            edges.tx[1].missing_peer_disposed = 7;
+            diagnostics.sample_worker(0, edges);
+            diagnostics.sample(
+                0,
+                SystemTime::now(),
+                Ok(SocketStats::default()),
+                RingSnapshot::default(),
+                PortSample::default(),
+            );
+            plane.stats_handle().install_xdp(diagnostics.clone());
+            let clash = clash_api::router(Arc::new(clash_api::ClashState {
+                published: plane.published(),
+                stats: plane.stats_handle(),
+                alive_set: plane.alive_set(),
+                cache_db: None,
+                connection_tracker: plane.connection_tracker(),
+                proxy_registry: plane.proxy_registry(),
+                mode_state: mode,
+                datapath_flags: flags,
+                control: None,
+                ui_download: plane.ui_download_handle(),
+                secret: String::new(),
+                connection_pool: plane.connection_pool(),
+                external_ui: String::new(),
+                log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
+                dns_service: plane.dns_service(),
+                stream_samplers: Default::default(),
+            }));
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let clash_addr = listener.local_addr()?;
+            let clash_server = tokio::spawn(async move { axum::serve(listener, clash).await });
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let native_addr = listener.local_addr()?;
+            let state = NativeState::new(
+                &mut plane,
+                native_addr,
+                SystemTime::now(),
+                std::time::Instant::now(),
+            )
+            .await?;
+            let native_server = NativeServer::start(listener, Arc::new(state));
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            for seen in [false, true] {
+                if seen {
+                    diagnostics.set_notrack_observed();
+                    diagnostics.dns_state(DnsProjectionState::Staged);
+                }
+                for (addr, path, pointer, full) in [
+                    (clash_addr, "/stats", "/xdp", true),
+                    (native_addr, "/api/v1/datapath", "/x-honk/xdp", false),
+                    (
+                        native_addr,
+                        "/api/v1/datapath?detail=full",
+                        "/x-honk/xdp",
+                        true,
+                    ),
+                ] {
+                    let mut request = client.get(format!("http://{addr}{path}"));
+                    if addr == native_addr {
+                        request = request.bearer_auth("local-test-token");
+                    }
+                    let body: serde_json::Value =
+                        request.send().await?.error_for_status()?.json().await?;
+                    let xdp = body.pointer(pointer).expect("installed XDP diagnostics");
+                    assert_eq!(xdp["notrack_observed"].as_bool(), Some(seen), "{path}");
+                    assert_eq!(xdp.get("queues").is_some(), full, "{path}");
+                    assert_eq!(
+                        xdp["worker_edges"][0]["tx"]["bulk"]["missing_peer_disposed"],
+                        "7"
+                    );
+                    if full {
+                        assert_eq!(xdp["queues"][0]["port"]["counters"]["rx"], "0");
+                    }
+                }
+            }
+            native_server.shutdown().await;
+            clash_server.abort();
+            assert!(clash_server.await.unwrap_err().is_cancelled());
+            Ok(())
+        }
+
+        #[test]
+        fn error_recovery_passive_reads_and_terminal_state_preserve_evidence() {
+            let budget = MemoryBudget::new(1 << 20);
+            let diagnostics = Diagnostics::new(&budget, 1, 1, std::iter::once(queue())).unwrap();
+            let stats = StatsManager::new();
+            assert!(stats.xdp_json(true).is_none());
+            stats.install_xdp(Arc::clone(&diagnostics));
+            assert_eq!(
+                serde_json::json!(stats.xdp_json(false))["state"],
+                "starting"
+            );
+            let first = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            let second = first + std::time::Duration::from_secs(1);
+            let socket = SocketStats {
+                rx_dropped: u64::MAX,
+                ..SocketStats::default()
+            };
+            let rings = RingSnapshot {
+                rx_producer: 0,
+                rx_consumer: u32::MAX,
+                ..RingSnapshot::default()
+            };
+            diagnostics.lifecycle(Lifecycle::Active);
+            diagnostics.sample(0, first, Ok(socket), rings, PortSample::default());
+            let good = serde_json::json!(stats.xdp_json(true));
+            assert_eq!(
+                good["queues"][0]["socket"]["rx_dropped"],
+                u64::MAX.to_string()
+            );
+            assert_eq!(good["queues"][0]["namespace_cookie"], u64::MAX.to_string());
+            assert_eq!(good["queues"][0]["rings"]["rx"]["consumer"], u32::MAX);
+            diagnostics.sample(
+                0,
+                second,
+                Err(io::Error::other("private failure")),
+                rings,
+                PortSample::default(),
+            );
+            let failed = serde_json::json!(stats.xdp_json(true));
+            let row = &failed["queues"][0];
+            assert_eq!(row["socket_available"], false);
+            assert!(row["socket"].is_null());
+            assert!(row["socket_errno"].is_null());
+            assert_eq!(row["socket_error"], "statistics_unavailable");
+            assert_eq!(row["socket_read_errors"], "1");
+            assert_eq!(row["last_success_at_unix_ms"], "1000");
+            assert_eq!(row["attempted_at_unix_ms"], "2000");
+            assert_eq!(failed, serde_json::json!(stats.xdp_json(true)));
+            assert!(!failed.to_string().contains("private failure"));
+            diagnostics.sample(0, second, Ok(socket), rings, PortSample::default());
+            let recovered = serde_json::json!(stats.xdp_json(true));
+            assert_eq!(recovered["queues"][0]["socket_available"], true);
+            assert!(recovered["queues"][0]["socket_error"].is_null());
+            assert_eq!(recovered["queues"][0]["socket_read_errors"], "1");
+            assert_eq!(recovered["queues"][0]["sequence"], "3");
+            diagnostics.lifecycle(Lifecycle::Closing);
+            assert_eq!(serde_json::json!(stats.xdp_json(false))["state"], "closing");
+            diagnostics.lifecycle(Lifecycle::FailedRetained);
+            diagnostics.lifecycle(Lifecycle::Active);
+            diagnostics.lifecycle(Lifecycle::Closed);
+            assert_eq!(
+                serde_json::json!(stats.xdp_json(false))["state"],
+                "failed_retained"
+            );
+            drop(stats);
+            assert!(budget.used() > 0, "the reader still funds the observation");
+            drop(diagnostics);
+            assert_eq!(budget.used(), 0);
+        }
+
+        #[test]
+        fn handoff_counts_keep_each_destination_and_kind() {
+            for workers in [1u8, 2, 3, 4] {
+                let stats =
+                    Diagnostics::new(&MemoryBudget::new(1 << 20), workers, 0, std::iter::empty())
+                        .unwrap();
+                for dest in 0..usize::from(workers) {
+                    stats.record_worker_handoff(dest, false, 1 + dest, Handoff::Accepted);
+                    stats.record_worker_handoff(dest, true, 64 - dest, Handoff::MailboxFull);
+                }
+                let observation =
+                    serde_json::json!(crate::stats::read::XdpWire(stats.clone(), true));
+                let rows = observation["handoffs"].as_array().unwrap();
+                assert_eq!(rows.len(), usize::from(workers.max(2)));
+                assert_eq!(
+                    observation["cross_worker_handoffs"],
+                    workers.to_string(),
+                    "aggregate must include every destination"
+                );
+                for (dest, row) in rows.iter().enumerate() {
+                    let active = dest < usize::from(workers);
+                    let n = usize::from(active);
+                    assert_eq!(
+                        row,
+                        &json!([
+                            {"packets": n.to_string(), "l3_bytes": (n*(dest+1)).to_string(), "refused":"0", "refused_l3_bytes":"0"},
+                            {"packets":"0", "l3_bytes":"0", "refused":n.to_string(), "refused_l3_bytes":(n*(64-dest)).to_string()}
+                        ]),
+                        "handoff counters must retain the actual destination {dest}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn exact_prepaid_queue_and_worker_storage() {
+            assert!(Diagnostics::memory_bytes(4, usize::MAX).is_err());
+            for (w, count) in [(1, 0), (1, 1), (4, 9)] {
+                let bytes = Diagnostics::memory_bytes(w, count).unwrap();
+                let short = MemoryBudget::new(bytes - 1);
+                let unfunded = std::iter::from_fn(|| panic!("consumed without funding"));
+                assert!(Diagnostics::new(&short, w, count, unfunded).is_err());
+                assert_eq!(short.used(), 0);
+                let budget = MemoryBudget::new(bytes);
+                let owner =
+                    Diagnostics::new(&budget, w, count, std::iter::repeat_n(queue(), count))
+                        .unwrap();
+                let state = owner.state.lock();
+                let actual = size_of_val(&*owner)
+                    + 2 * size_of::<usize>()
+                    + size_of_val(&*state.queues)
+                    + size_of_val(&*state.workers)
+                    + size_of_val(&*owner.handoffs);
+                assert_eq!(
+                    budget.used(),
+                    actual,
+                    "reserve all retained arrays and Arc metadata"
+                );
+                drop(state);
+                drop(owner);
+                assert_eq!(budget.used(), 0);
+            }
+        }
+
+        #[test]
+        fn saturated_edges_fit_the_full_wire_ceiling() {
+            use crate::stats::read::XdpWire;
+            use honk_xsk::WakeupCounters;
+            const M: u64 = u64::MAX;
+            let p = ProtocolCounts {
+                udp: M,
+                tcp: M,
+                fragment: M,
+                other: M,
+            };
+            let worker = WorkerEdges {
+                ingress: IngressEdges {
+                    decode_rejected: M,
+                    invalid_l3: M,
+                    placement_miss: p,
+                    local_endpoint: p,
+                    handoff_attempted: p,
+                    handoff_accepted: p,
+                    dispatch_failed: p,
+                    rx_would_block: p,
+                    rx_out_of_memory: p,
+                    mailbox_received: p,
+                    mailbox_would_block: p,
+                    mailbox_out_of_memory: p,
+                },
+                tx: [TxEdges {
+                    emitted: M,
+                    published: M,
+                    port_would_block: M,
+                    scope_credit_exhausted: M,
+                    idle: M,
+                    burst_empty_or_short_cancelled: M,
+                    missing_peer_disposed: M,
+                }; 2],
+                epoll: WaitEdges {
+                    sleep_aborted: M,
+                    service_retry_1ms: M,
+                    driver_due: M,
+                    driver_deadline_sub_ms: M,
+                    driver_deadline_ms_or_more: M,
+                    pressure_1s: M,
+                    drain_deadline: M,
+                    idle_infinite: M,
+                    timeout: M,
+                    wake_eventfd: M,
+                    fd_events: M,
+                    eintr: M,
+                },
+                direct_udp: Some(DirectUdpCounters {
+                    send_batches: M,
+                    submitted_packets: M,
+                    gso_batches: M,
+                    gso_packets: M,
+                    retry_1ms_eagain: M,
+                    retry_1ms_ebusy: M,
+                    retry_skipped: M,
+                }),
+            };
+            let pair = [WakeupCounters {
+                checks: M,
+                flag_set: M,
+                issued: M,
+                gate_suppressed: M,
+                eagain: M,
+                ebusy: M,
+                enobufs: M,
+                eintr: M,
+            }; 2];
+            let mut q = queue();
+            q.sequence = M;
+            q.port = Some(PortSample {
+                counters: PortCounters {
+                    rx: M,
+                    rx_oversize_drops: M,
+                    fill: M,
+                    submitted: M,
+                    completed: M,
+                    published_packets: M,
+                    publication_count_unavailable: true,
+                    invalid: M,
+                    rx_kicks: M,
+                    tx_kicks: M,
+                    wakeup_errors: M,
+                },
+                wakeups: Wakeups {
+                    refill: pair,
+                    rx_batch_exit: pair,
+                    tx_batch_exit: pair,
+                    standalone_or_drain: pair,
+                },
+            });
+            q.sample(
+                SystemTime::now(),
+                Ok(SocketStats {
+                    rx_dropped: M,
+                    rx_fill_ring_empty_descs: M,
+                    rx_invalid_descs: M,
+                    rx_ring_full: M,
+                    tx_invalid_descs: M,
+                    tx_ring_empty_descs: M,
+                }),
+                RingSnapshot::default(),
+            );
+            let budget = MemoryBudget::new(1 << 24);
+            let diag = Diagnostics::new(&budget, 4, 4096, std::iter::repeat_n(q, 4096)).unwrap();
+            diag.state.lock().dns_decisions = Some([Some(M); DNS_DECISIONS.len()]);
+            for (index, row) in diag.handoffs.iter().enumerate() {
+                diag.sample_worker(index, worker);
+                for c in row {
+                    for counter in [
+                        &c.packets,
+                        &c.bytes,
+                        &c.refused,
+                        &c.refused_bytes,
+                        &c.no_cell,
+                        &c.mailbox_full,
+                        &c.mailbox_closed,
+                        &c.received,
+                        &c.close_drained,
+                    ] {
+                        counter.store(M, Ordering::Relaxed);
+                    }
+                }
+            }
+            let wire = XdpWire(diag.clone(), true);
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&wire).unwrap());
+            assert!(bytes.len() <= 64 * 1024);
+            let full: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(full["truncated"], true);
+            assert_eq!(full["queue_count"], 4096);
+            let summary = serde_json::to_vec(&XdpWire(diag, false)).unwrap();
+            assert!(summary.len() < 16 * 1024);
+            let summary: serde_json::Value = serde_json::from_slice(&summary).unwrap();
+            assert!(summary.get("queues").is_none());
+            for pointer in [
+                "/worker_edges/3/tx/bulk/scope_credit_exhausted",
+                "/worker_edges/2/direct_udp/gso_packets",
+                "/worker_edges/1/epoll/driver_deadline_sub_ms",
+                "/worker_edges/0/ingress/placement_miss/udp",
+                "/handoff_edges/3/1/received",
+                "/queues/0/port/counters/published_packets",
+                "/queues/0/port/counters/rx_oversize_drops",
+                "/queues/0/port/wakeups/tx_batch_exit/tx/eagain",
+            ] {
+                assert_eq!(full.pointer(pointer).unwrap(), &M.to_string());
+            }
+            assert!(!full["queues"].as_array().unwrap().is_empty());
+        }
+
+        #[test]
+        fn allocation_admission_saturation_and_projection_are_bounded() {
+            let empty = MemoryBudget::new(0);
+            let mut consumed = 0;
+            let queues = std::iter::once_with(|| {
+                consumed += 1;
+                queue()
+            });
+            assert!(Diagnostics::new(&empty, 1, 1, queues).is_err());
+            assert_eq!(consumed, 0);
+            let budget = MemoryBudget::new(1 << 24);
+            let mut observation = queue();
+            observation.sequence = u64::MAX;
+            observation.read_errors = u64::MAX;
+            let diagnostics =
+                Diagnostics::new(&budget, 1, 4096, std::iter::repeat_n(observation, 4096)).unwrap();
+            diagnostics.sample(
+                0,
+                SystemTime::UNIX_EPOCH,
+                Err(io::Error::from_raw_os_error(libc::EIO)),
+                RingSnapshot::default(),
+                PortSample::default(),
+            );
+            let full = serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), true));
+            assert_eq!(full["queues"][0]["sequence"], u64::MAX.to_string());
+            assert_eq!(
+                full["queues"][0]["socket_read_errors"],
+                u64::MAX.to_string()
+            );
+            assert_eq!(full["queues"][0]["socket_errno"], libc::EIO);
+            assert_eq!(full["truncated"], true);
+            assert_eq!(full["queue_count"], 4096);
+            assert!(serde_json::to_vec(&full).unwrap().len() <= 64 * 1024);
+            assert!(
+                serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), false))
+                    .get("queues")
+                    .is_none()
+            );
+            diagnostics.lifecycle(Lifecycle::Closed);
+            diagnostics.lifecycle(Lifecycle::FailedRetained);
+            assert_eq!(
+                serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), false))["state"],
+                "closed"
+            );
+        }
+    }
+}
+
+#[cfg(any(test, feature = "native-api", feature = "clash-api"))]
+pub(crate) mod read {
+    #[cfg(target_os = "linux")]
+    mod xdp;
+    #[cfg(target_os = "linux")]
+    pub(crate) use xdp::XdpWire;
+    #[cfg(target_os = "linux")]
+    impl super::StatsManager {
+        pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
+            self.xdp
+                .read()
+                .as_ref()
+                .map(|d| XdpWire(std::sync::Arc::clone(d), full))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) type XdpWire = ();
+    #[cfg(not(target_os = "linux"))]
+    impl super::StatsManager {
+        pub(crate) fn xdp_json(&self, _: bool) -> Option<XdpWire> {
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OutboundCounters {
+    pub(crate) by_kind: [DashMap<String, Arc<OutboundTracker>>; 3],
+    since: std::time::SystemTime,
+}
+
+impl AsRef<std::time::SystemTime> for OutboundCounters {
+    fn as_ref(&self) -> &std::time::SystemTime {
+        &self.since
+    }
+}
+
 /// Statistics manager that tracks per-outbound metrics.
 #[derive(Debug)]
 pub struct StatsManager {
-    trackers: [DashMap<String, OutboundTracker>; 3],
+    pub(crate) counters: OutboundCounters,
     udp: UdpStats,
     tcp: TcpStats,
-    #[cfg(feature = "native-api")]
-    counter_since: std::time::SystemTime,
+    #[cfg(target_os = "linux")]
+    xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
@@ -504,13 +1398,39 @@ impl WarmSnapshot {
 impl StatsManager {
     pub fn new() -> Self {
         Self {
-            trackers: std::array::from_fn(|_| DashMap::new()),
+            counters: OutboundCounters {
+                by_kind: std::array::from_fn(|_| DashMap::new()),
+                since: std::time::SystemTime::now(),
+            },
             udp: UdpStats::default(),
             tcp: TcpStats::default(),
-            #[cfg(feature = "native-api")]
-            counter_since: std::time::SystemTime::now(),
+            #[cfg(target_os = "linux")]
+            xdp: parking_lot::RwLock::new(None),
             warm_marks: DashMap::new(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_direct_attach_fallback(&self, remote_bound: bool) {
+        if let Some(state) = self.xdp.read().as_ref() {
+            let _ = state.direct_attach_fallback.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| n.checked_add(1),
+            );
+            if !remote_bound {
+                let _ = state.direct_attach_fallback_failed.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |n| n.checked_add(1),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_xdp(&self, diagnostics: Arc<xdp::Diagnostics>) {
+        *self.xdp.write() = Some(diagnostics);
     }
 
     pub(crate) fn with_tcp_flow_limit(limit: usize) -> Self {
@@ -612,8 +1532,8 @@ impl StatsManager {
     /// Resolve an outbound tracker once for a long-lived data path. Callers
     /// that already retain the returned value avoid allocating an outbound
     /// name and taking a DashMap shard lock for every packet.
-    pub fn outbound_tracker(&self, outbound: &str, kind: OutboundKind) -> OutboundTracker {
-        let trackers = &self.trackers[kind as usize];
+    pub fn outbound_tracker(&self, outbound: &str, kind: OutboundKind) -> Arc<OutboundTracker> {
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             return tracker.clone();
         }
@@ -621,7 +1541,7 @@ impl StatsManager {
     }
 
     /// Track one connection using an already-resolved tracker.
-    pub fn track_outbound(&self, tracker: OutboundTracker) -> ActiveConnectionGuard {
+    pub fn track_outbound(&self, tracker: Arc<OutboundTracker>) -> ActiveConnectionGuard {
         tracker.increment_connections();
         ActiveConnectionGuard { tracker }
     }
@@ -749,24 +1669,29 @@ impl StatsManager {
     pub fn record_udp_slow_permit_closed(&self) {
         self.udp.slow_permit_closed.fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg(feature = "ebpf")]
-    pub fn update_udp_nfqueue_local_stats(&self, stats: honk_nfqueue::QueueLocalStats) {
+    #[cfg(feature = "legacy-tc")]
+    pub fn update_udp_nfqueue_local_stats(
+        &self,
+        held_packets: usize,
+        held_peak: usize,
+        socket_receive_buffer_bytes: usize,
+    ) {
         self.udp
             .nfqueue
             .held_packets
-            .store(stats.held_packets as u64, Ordering::Relaxed);
+            .store(held_packets as u64, Ordering::Relaxed);
         self.udp
             .nfqueue
             .held_peak
-            .store(stats.held_peak as u64, Ordering::Relaxed);
+            .store(held_peak as u64, Ordering::Relaxed);
         self.udp
             .nfqueue
             .socket_receive_buffer_bytes
-            .store(stats.socket_receive_buffer_bytes as u64, Ordering::Relaxed);
+            .store(socket_receive_buffer_bytes as u64, Ordering::Relaxed);
     }
 
-    #[cfg(feature = "ebpf")]
-    pub fn update_udp_nfqueue_service_stats(&self, stats: honk_nfqueue::QueueStats) {
+    #[cfg(feature = "legacy-tc")]
+    pub fn update_udp_nfqueue_service_stats(&self, stats: NfqueueServiceSample) {
         self.udp
             .nfqueue
             .kernel_stats_available
@@ -783,14 +1708,14 @@ impl StatsManager {
             .nfqueue
             .kernel_user_dropped
             .store(stats.kernel_user_dropped, Ordering::Relaxed);
-        self.update_udp_nfqueue_local_stats(honk_nfqueue::QueueLocalStats {
-            held_packets: stats.held_packets,
-            held_peak: stats.held_peak,
-            socket_receive_buffer_bytes: stats.socket_receive_buffer_bytes,
-        });
+        self.update_udp_nfqueue_local_stats(
+            stats.held_packets,
+            stats.held_peak,
+            stats.socket_receive_buffer_bytes,
+        );
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub fn record_udp_nfqueue_service_stats_error(&self) {
         self.udp
             .nfqueue
@@ -802,7 +1727,7 @@ impl StatsManager {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub fn update_udp_nfqueue_actor_queue(
         &self,
         depth: usize,
@@ -823,7 +1748,7 @@ impl StatsManager {
         );
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub fn record_udp_nfqueue_actor_queue_full(&self) {
         self.udp
             .nfqueue
@@ -831,7 +1756,7 @@ impl StatsManager {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub fn record_udp_nfqueue_correlator_full(&self) {
         self.udp
             .nfqueue
@@ -934,7 +1859,7 @@ impl StatsManager {
 
     /// Record bytes transferred through an outbound.
     pub fn record_bytes(&self, outbound: &str, kind: OutboundKind, tx: u64, rx: u64) {
-        let trackers = &self.trackers[kind as usize];
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             tracker.add_bytes(tx, rx);
             return;
@@ -945,40 +1870,9 @@ impl StatsManager {
             .add_bytes(tx, rx);
     }
 
-    pub(crate) fn byte_counters(
-        &self,
-        outbound: &str,
-        kind: OutboundKind,
-    ) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
-        let trackers = &self.trackers[kind as usize];
-        if let Some(tracker) = trackers.get(outbound) {
-            return (Arc::clone(&tracker.tx_bytes), Arc::clone(&tracker.rx_bytes));
-        }
-        let tracker = trackers.entry(outbound.to_owned()).or_default();
-        (Arc::clone(&tracker.tx_bytes), Arc::clone(&tracker.rx_bytes))
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
-        self.trackers
-            .iter()
-            .flat_map(|trackers| trackers.iter())
-            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
-                Some((
-                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
-                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
-                ))
-            })
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn counter_since(&self) -> std::time::SystemTime {
-        self.counter_since
-    }
-
     /// Record an error on an outbound.
     pub fn record_error(&self, outbound: &str, kind: OutboundKind) {
-        let trackers = &self.trackers[kind as usize];
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             tracker.increment_errors();
             return;
@@ -992,7 +1886,12 @@ impl StatsManager {
     /// Get a snapshot of all per-outbound statistics.
     pub fn snapshot(&self) -> std::collections::HashMap<String, OutboundStats> {
         let mut snapshot = std::collections::HashMap::<String, OutboundStats>::new();
-        for entry in self.trackers.iter().flat_map(|trackers| trackers.iter()) {
+        for entry in self
+            .counters
+            .by_kind
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+        {
             let value = entry.value().snapshot();
             let merged = snapshot.entry(entry.key().clone()).or_default();
             merged.tx_bytes = merged.tx_bytes.saturating_add(value.tx_bytes);
@@ -1001,34 +1900,6 @@ impl StatsManager {
             merged.total_conns = merged.total_conns.saturating_add(value.total_conns);
             merged.errors = merged.errors.saturating_add(value.errors);
         }
-        snapshot
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn native_snapshot(&self) -> Vec<NativeOutboundCounters> {
-        let mut snapshot = Vec::new();
-        for kind in [
-            OutboundKind::Builtin,
-            OutboundKind::Node,
-            OutboundKind::Group,
-        ] {
-            for entry in &self.trackers[kind as usize] {
-                snapshot.push(NativeOutboundCounters {
-                    name: entry.key().clone(),
-                    kind,
-                    active_connections: entry.active_connections.load(Ordering::Relaxed),
-                    total_connections: entry.total_connections.load(Ordering::Relaxed),
-                    upload_bytes: entry.tx_bytes.load(Ordering::Relaxed),
-                    download_bytes: entry.rx_bytes.load(Ordering::Relaxed),
-                    errors: entry.errors.load(Ordering::Relaxed),
-                });
-            }
-        }
-        snapshot.sort_unstable_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-        });
         snapshot
     }
 
@@ -1219,14 +2090,6 @@ mod tests {
     }
 
     #[test]
-    fn config_reserved_mark_mask_matches_the_datapath() {
-        assert_eq!(
-            honk_config::routing::DATAPATH_RESERVED_MARK_MASK,
-            honk_ebpf_common::SKB_MARK_RESERVED_MASK
-        );
-    }
-
-    #[test]
     fn warm_snapshot_routes_vless_sessions() {
         let mut snapshot = WarmSnapshot::default();
         snapshot.add_protocol_counts(
@@ -1262,7 +2125,12 @@ mod tests {
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _accepted = listener.accept().await.unwrap();
-        pool.deposit_tcp(&addr.to_string(), stream).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr.to_string(),
+            stream,
+        )
+        .await;
 
         let unmarked = stats.warm_snapshot(&generation, &pool);
         assert_eq!(unmarked.traffic_nodes, 1);
@@ -1281,7 +2149,12 @@ mod tests {
             WarmSnapshot::default()
         );
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        pool.deposit_tcp(&addr.to_string(), stream).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr.to_string(),
+            stream,
+        )
+        .await;
         let rewarmed = stats.warm_snapshot(&generation, &pool);
         assert_eq!(rewarmed.traffic_nodes, 1);
         assert_eq!(rewarmed.preconnect_nodes, 0);
@@ -1362,11 +2235,11 @@ mod tests {
         assert_eq!(settled.tuic_clients, 1);
         generation.shutdown().await;
     }
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     #[test]
     fn nfqueue_kernel_stats_failures_are_visible() {
         let stats = StatsManager::new();
-        stats.update_udp_nfqueue_service_stats(honk_nfqueue::QueueStats {
+        stats.update_udp_nfqueue_service_stats(NfqueueServiceSample {
             kernel_queue_depth: 7,
             kernel_dropped: 2,
             kernel_user_dropped: 3,
@@ -1377,13 +2250,14 @@ mod tests {
         let available = stats.udp_snapshot().nfqueue;
         assert!(available.kernel_stats_available);
         assert_eq!(available.kernel_queue_depth, 7);
+        assert_eq!(available.kernel_dropped, 2);
+        assert_eq!(available.kernel_user_dropped, 3);
+        assert_eq!(available.held_packets, 4);
+        assert_eq!(available.held_peak, 5);
+        assert_eq!(available.socket_receive_buffer_bytes, 6);
         assert_eq!(available.kernel_stats_read_errors, 0);
 
-        stats.update_udp_nfqueue_local_stats(honk_nfqueue::QueueLocalStats {
-            held_packets: 1,
-            held_peak: 6,
-            socket_receive_buffer_bytes: 8192,
-        });
+        stats.update_udp_nfqueue_local_stats(1, 6, 8192);
         stats.record_udp_nfqueue_service_stats_error();
         let unavailable = stats.udp_snapshot().nfqueue;
         assert!(!unavailable.kernel_stats_available);
@@ -1394,7 +2268,6 @@ mod tests {
         assert_eq!(unavailable.socket_receive_buffer_bytes, 8192);
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_traffic_overflow_is_unknown_not_wrapped() {
         let stats = StatsManager::new();
@@ -1404,7 +2277,6 @@ mod tests {
         assert_eq!(stats.traffic_totals(), None);
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_counters_retain_kind_and_full_width_across_config_changes() {
         let stats = StatsManager::new();

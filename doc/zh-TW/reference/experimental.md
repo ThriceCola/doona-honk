@@ -41,9 +41,11 @@ assets {
 
 ### `udp_nfqueue`
 
-`udp_nfqueue { enabled: ... }` 已棄用，改用 `global.nfqueue_enable`。dae 載入器和結構化設定載入器仍接受這一段，並輸出遷移 warning。只有沒設定全域鍵時，載入器才把這裡的 `enabled` 值當作 `global.nfqueue_enable`。`enabled` 取布林值，預設 `false`，所以空段 `udp_nfqueue {}` 會關掉 NFQUEUE；想保留預設開啟的全域設定，就把整段刪掉。
+`experimental.udp_nfqueue.enabled` 已棄用，會產生遷移警告。在 TC 上，全域鍵優先；未設全域鍵時採用舊 `enabled` 值（舊空區塊為 `false`）。兩者皆省略才會保留 TC 預設的 `true`。
 
-下例中全域鍵優先，NFQUEUE 保持關閉：
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
+
+下例使用 TC（未指定 `datapath`），全域鍵優先，NFQUEUE 保持關閉：
 
 ```dae
 global {
@@ -77,7 +79,7 @@ experimental {
 | `allowed_hosts` | `省略` | 額外放行的 HTTP Host 位址。見 [`native_api.allowed_hosts`](#native_apiallowed_hosts)。 |
 | `ui` | `""` | 本機面板目錄或內嵌靜態資源。見 [`native_api.ui`](#native_apiui)。 |
 | `record_flows` | `true` | 在流診斷需求或明確的執行時設定下，允許記錄有界的使用者態流。 |
-| `record_traffic` | `true` | 即使沒有用戶端，也保留 600 秒內的 600 個流量取樣點。 |
+| `record_traffic` | `true` | 即使沒有用戶端，也保留 3600 秒（1 小時）內的 3600 個流量取樣點。 |
 | `record_memory` | `true` | 即使沒有用戶端，也保留 600 秒內的 600 個記憶體取樣點。 |
 | `record_logs` | `true` | 在獲准的 `/logs` SSE 需求或明確的執行時設定下，允許保留 60 秒內的 512 條結構化日誌。 |
 | `record_dns_log` | `true` | 在成功的 `/dns/log` GET 或明確的執行時設定下，允許記錄用戶端 DNS 歷史，最多 512 條、8 MiB。 |
@@ -101,7 +103,7 @@ experimental {
 
 原生 API 回應會依值遮蔽本欄位和 `clash_api.secret`。短於 8 位元組的值不遮蔽，啟動時回報。
 
-token 至少 16 位元組，並且不可預測。token 模式下，已啟用的 listener 不在 loopback 上（萬用字元繫結也算非 loopback）而 secret 短於 16 位元組時，honk 在啟動啟用時記一次 WARN，之後每次重新啟用已接受的設定再記一次。這條 WARN 只帶 `listen` 和 `secret_length` 兩個結構化欄位，不記錄 secret，也不拒絕設定。只監聽 loopback 位址或使用密碼模式時不會出現這條 WARN。它與上面短於 8 位元組就不遮蔽的 warning 是兩條獨立的 warning。
+token 至少 16 位元組，並且不可預測。token 模式下，已啟用的 listener 不在 loopback 上（萬用字元繫結也算非 loopback），且 secret 短於 16 位元組時，honk 會記錄一條 WARN。啟動啟用時記一次，之後每次重新啟用已接受的設定再記一次。這條 WARN 只帶 `listen` 和 `secret_length` 兩個結構化欄位，不記錄 secret，也不拒絕設定。只監聽 loopback 位址或使用密碼模式時不會出現這條 WARN。它與上面短於 8 位元組就不遮蔽的 warning 是兩條獨立的 warning。
 
 ### `native_api.password_auth`
 
@@ -197,25 +199,27 @@ Host 和 Origin 的檢查獨立於認證：
 
 ### Geodata 來源
 
-設定檔案裡的 geodata 來源由管理員決定，修改要重新啟動，來源寫入無法改變它。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和 content encoding。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。用 `assets.geodata.route` 或已儲存的路由，可以讓下載走路由規則，或改為經過某個代理群組；路由承載不了請求時不會退回直連。每次更新都用當時適用的設定來源、已儲存來源或內建來源。[主檔案項目與 geodata 契約](./api.md#主檔案項目與-geodata-管理)說明了網路期限、依已驗證位元組啟用和部分耐久替換，不承諾復原。
+設定檔案裡的 geodata 來源由管理員決定，修改要重新啟動，來源寫入無法改變它。啟用狀態資料庫時，下載還可以用已認證的 URL 覆寫，或改用內建來源。honk 會拒絕 userinfo、fragment、redirect 和 content encoding。直連的網域名稱來源需要設定 `global.bootstrap_resolver`，不會退回系統 DNS。
+
+用 `assets.geodata.route` 或已儲存的路由，可以讓下載走路由規則，或改為經過某個代理群組；路由承載不了請求時不會退回直連。每次更新都用當時適用的設定來源、已儲存來源或內建來源。[主檔案項目與 geodata 契約](./api.md#主檔案項目與-geodata-管理)說明了網路期限、依已驗證位元組啟用和部分耐久替換，不承諾復原。
 
 Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載入器仍接受舊版 `native_api` 欄位，每個欄位產生一條 warning；哪個欄位替代哪個，見 Assets 參考中的表格。
 
 ### 共用取樣與可選歷史
 
-流量歷史和記憶體歷史共用現成的一秒 sampler。歷史只放在記憶體裡，重新啟動即清空。錯過取樣點時留下缺口或 null，honk 既不補零，也不插值。記憶體讀數取自行程 RSS 和可用的 cgroup v2 資料，不採用核心記憶體核算。
+流量歷史和記憶體歷史共用現成的一秒 sampler。歷史只放在記憶體裡，重新啟動即清空。錯過取樣點時留下缺口或 null，honk 既不補零，也不插值。記憶體讀數包含行程 RSS、可用的 cgroup v2 資料，以及 `kernel.ebpf_bytes`：本行程自有 BPF map 和 program 的 memlock 用量，每個核心物件只計一次。
 
 `record_flows: false` 禁止記錄流，明確的執行時設定也不例外。`record_logs: false` 禁止擷取日誌，`record_dns_log: false` 禁止記錄 DNS 歷史。`record_traffic: false` 和 `record_memory: false` 關閉對應歷史，並在重新啟動後釋放緩衝。即時計數、runtime 讀數、出站讀數、記憶體讀數、主控台日誌和 Clash 日誌照常可用。
 
 流、日誌和 DNS 日誌三種自動擷取各有獨立的 60 秒寬限期。普通 events 請求只開啟事件擷取。成功的流讀取或明確的流事件過濾器開啟流擷取；`/logs` SSE 開啟日誌擷取；成功的 `/dns/log` GET 開啟 DNS 日誌擷取。其他 API 請求、設定驗證、失敗的 GET 和 HEAD 都不會開啟診斷擷取；執行時的 On/Off 和設定禁止依[使用者態記錄流](./api.md#使用者態記錄流)的契約處理。
 
-`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限，以及原生日誌等級，但不能開啟已關閉的 recorder。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復設定值；provider 重新整理或網路重新整理則保留臨時值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
+`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源與 `subscriptions.auto_update` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
 
 ### 設定管理的信任邊界
 
 只有在啟動時真正載入 `.dae` 檔案，才能擷取設定來源。在程式碼裡建構的設定和 serde 載入都沒有這種來源快照。
 
-- 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份資料。
+- 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份已遮蔽資料；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已認證憑證。
 - 含認證資訊的來源檔案保持唯讀，hash 仍依原始位元組計算。
 - 來源的 `path` 是相對入口目錄的名稱，`absolute_path` 給出正規化後的絕對路徑。
 - 如果主檔案要透過 API 編輯，先在本機把認證資訊移進一個專用的唯讀 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
@@ -224,7 +228,7 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 
 能不能讀內容和能不能寫入是兩件事。含認證資訊的來源可以讀，但內容被遮蔽，遮蔽後的內容不能回寫。Selector 寫入、受限群組 PATCH，以及主檔案的建立和刪除，都走同一套來源寫入權限。自動策略裡的固定成員只在執行時生效，不寫回來源。
 
-來源 PUT 的 `If-Match` 依磁碟位元組的 SHA-256 求值，遵循 RFC 9110：strong tag、清單或多個 field line、`*` 都能比對，weak tag 永不比對。寫完後還要執行真正的 reload 操作。寫入成功不代表啟用成功；不與其他編輯者協調的外部編輯器仍可能搶在最後一次檢查和改名之間寫入。受限群組 PATCH 重用同一套來源交易，但要求已接受的群組 ETag 或設定 ETag，並在寫入前和啟用前各檢查一次；來源和依賴分別檢查，這個 revision 不是磁碟 hash。具體怎麼從失敗中恢復，見 [API 契約](./api.md#主檔案項目與-geodata-管理)。
+來源 PUT 的 `If-Match` 依磁碟位元組的 SHA-256 求值，遵循 RFC 9110：strong tag、清單或多個 field line、`*` 都能比對，weak tag 永不比對。寫完後還要執行真正的 reload 操作。寫入完成不等於啟用成功；不與其他編輯者協調的外部編輯器仍可能搶在最後一次檢查和改名之間寫入。受限群組 PATCH 重用同一套來源交易，但要求已接受的群組 ETag 或設定 ETag，並在寫入前和啟用前各檢查一次；來源和依賴分別檢查，這個 revision 不是磁碟 hash。失敗後如何復原，見 [API 契約](./api.md#主檔案項目與-geodata-管理)。
 
 ### 探測目標
 
@@ -306,7 +310,7 @@ experimental {
 
 `enabled` 決定狀態資料庫儲存哪些執行時快取表。省略時儲存 Selector 選擇和延遲樣本；`true` 還會儲存 Clash 模式和 GLOBAL 選擇，並允許 `store_dns`；`false` 什麼都不存。
 
-升級提示：想儲存 Clash 模式和 GLOBAL 選擇，要把 `enabled` 明確設為 `true`；DNS 應答還要另外開啟 `store_dns: true`。明確寫 `false` 會關掉這些執行時快取儲存，但設定、認證資訊和訂閱各自的儲存不受影響。
+升級提示：想儲存 Clash 模式和 GLOBAL 選擇，要把 `enabled` 明確設為 `true`；DNS 應答還要另外開啟 `store_dns: true`。明確寫 `false` 會關掉這些執行時快取儲存，但設定、認證資訊、訂閱以及原生按小時流量用量儲存不受影響。
 
 ```dae
 experimental {
@@ -368,7 +372,7 @@ experimental {
 
 ### DNS 持久化
 
-`store_dns: true` 時，每條應答是 `dns_answer` 表裡的一列，內容是 `HDNS` version 2 編碼，以精確快取 key 的摘要作 primary key。恢復時只接受同時滿足這些條件的列：沒過期，且 key 摘要、正規化 query wire、response wire 身分和目前的 DNS policy 全部符合。精確 key 裡同時有入口 profile、request scope 和 operation，所以不會在不同 DNS 情境之間混用。編碼後超過 4 KiB 的項目不寫入，並計入 `oversize`。
+`store_dns: true` 時，每條持久化的應答是 `dns_answer` 表裡的一列，內容是 `HDNS` version 3 編碼，以精確快取 key 的摘要作 primary key。恢復時只接受同時滿足這些條件的列：沒過期，且 key 摘要、正規化 query wire、response wire 身分和目前的 DNS policy 全部符合。該 key 儲存目前策略摘要、resolver 快取 ID、`asis` 目的地、正規化 query wire 與入口 profile，沒有獨立的 request scope 或 operation 欄位。honk 不持久化沒有 leaf 的快取應答。編碼後超過 4 KiB 的項目不寫入，並計入 `oversize`。
 
 ### 從 `cache.db` 升級
 

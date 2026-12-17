@@ -42,6 +42,104 @@ dns {
 }
 ```
 
+
+## Resolver pipelines
+
+Tier 0 keeps the legacy `routing.request` and `routing.response` tables. Tier 1 keeps those tables and adds named resolvers that request rules and other resolvers can reference. Tier 2 replaces the tables with flat client `routing` rules; keep its `node_host` rules separate. Do not mix flat and legacy routing, legacy cache scalars and `cache {}`, or legacy request `subtag()` and `node_host`, even across includes.
+
+```dae
+dns {
+    cache { size: 10000 }
+    upstream {
+        primary: 'udp://192.0.2.53:53' -> direct
+        backup: 'tcp://192.0.2.54:53' -> direct
+    }
+    resolver {
+        local {
+            upstream: fallback(primary, backup, wait: 150ms)
+            ttl: 60..300
+        }
+        local_v4: local -> prefer(ipv4)
+    }
+    node_host { qname(suffix: nodes.example) -> primary }
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        ingress(bind) -> local_v4
+        fallback: local
+    }
+}
+```
+
+Resolver and upstream names use one ASCII-lowercase namespace. A resolver name is an identifier of ASCII letters, digits, `_`, `-` and `.`; it cannot be `default`, an upstream name, another resolver, or a reserved keyword (`asis`, `hosts`, `reject`, `reply`, `accept`, `direct`, `fallback`, `parallel`, `forward`, `cache`, `prefer`, `project`, `ttl`, `ecs`, `drop_qtype`, `response`). A resolver name conflict reports `dns-name-conflict`.
+
+Write a resolver as a block of `key: value` settings or as a stage chain, as `local` and `local_v4` do in the example above.
+
+A continuation starts with a spaced `->` on the next line; comment-only lines are allowed, and a blank line breaks the chain. Block fields are `upstream`, `timeout`, `ecs`, `cache`, `project`, `prefer`, `ttl`, `drop_qtype`, `reject`, `reply` and `response`. `upstream` must name a resolver or upstream, `asis`, `hosts`, or a `fallback` or `parallel` of them. `forward(name[, timeout: <duration>])` names a target in a chain and can add its own timeout.
+
+A chain needs exactly one target stage and accepts at most one stage of each other kind; duplicate stages are rejected. Resolver references must be acyclic. On each path, resolver references, combination branches and `response` tables share one depth limit of eight levels. Combinations hold two to four branches; a chain's branches together hold at most four concurrent leaves. `parallel` cannot contain another `parallel`.
+
+### Stages
+
+| Stage | Arguments | Effect |
+| --- | --- | --- |
+| Upstream or resolver name | identifier | Query that upstream, or evaluate the named resolver. |
+| `forward(name[, timeout: <duration>])` | target name; optional positive duration | Select the target and apply the timeout to this stage. |
+| `asis` | | Re-query the intercepted original destination. Fails without one. |
+| `hosts` | | Answer IN A/AAAA from the `use_host` snapshot; a miss falls through to the next rule or branch, and yields no match when none remains. |
+| `reject` or `reject(nodata\|nxdomain\|refused)` | optional RCODE | Return a local response with that RCODE; bare `reject` is `nodata`. |
+| `reply(IP, ..., [ttl: <seconds>])` | one or more literal IPs; optional positive TTL, default `60` | Return a synthetic NOERROR answer with matching A/AAAA records; other QTYPEs get NODATA. `reply` publishes no routing facts by default; `project(on)` lets eligible non-loopback, non-unspecified literal addresses publish. |
+| `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | two to four `->`-joined branch chains | Start branches in order. The next branch starts when an earlier branch fails or returns an unusable answer, or after `wait` when set. `Closed` or `BudgetExceeded` from any branch, or a first-branch refusal, overload, or terminal upstream error, ends the group. `primary_timeout` bounds the first branch. |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | two to four `->`-joined branch chains | Start branches eligible for speculative execution together; an ineligible branch waits until it gains primary eligibility. `primary_timeout` bounds the first branch. `wait` is accepted but staggers branch starts only in `fallback`. |
+| `accept` | | Response tables only: keep the current response. |
+| `cache(off\|false)` | | Bypass cache reads and writes for this path. Place it in a standalone chain or on the whole combination, not inside a `fallback` or `parallel` branch. |
+| `drop_qtype(type, ...)` | QTYPE names or numeric codes | Answer matching QTYPEs with NODATA before exchange, without caching or routing projection. |
+| `ecs(strip\|auto\|auto(IPv4)\|IPv4\|IPv4/prefix)` | | Override ECS on this path: disable honk-injected ECS while forwarding the original query unchanged, infer, or set a prefix. The policy closest to the upstream takes precedence. |
+| `prefer(ipv4\|ipv6\|off\|none)` | | Override address-family preference for rendering on this path. |
+| `project(on\|true\|off\|false)` | | Enable or suppress routing projection for this path. |
+| `ttl(<n> \| <min>..<max> \| min: <n>, max: <n>)` | positive `u32` bounds | Clamp the selected TTL of positive answers into the inclusive range. A single value sets both bounds. |
+| `timeout(<duration>)` | positive duration | Bound exchanges on this path; the smallest bound applies. |
+| `response { ... }` | response rule table | Evaluate the returned answer. Every `response` stage runs in written order on a new upstream answer. |
+
+Durations accept `ms` or `s` suffixes, such as `150ms` or `2s`, or a bare number of milliseconds. A bare `accept` is rejected in request chains. `reject`, `reply` and `drop_qtype` do not read or write the cache. A `hosts` address entry does not read or write it; a `hosts` alias selects a new request plan for the target name. That plan can use the cache or query upstream, and the composed answer is not cached.
+
+A `response` table uses the same rule syntax and response predicates listed below. `upstream(name)` matches the leaf upstream that produced the answer, not a resolver name. A response rule can query an upstream or resolver, accept, reject, or stop the table.
+
+### Pipeline conditions
+
+Conditions in one rule are joined with `&&`; predicate arguments are OR-ed; prefix a predicate with `!` to negate it.
+
+| Syntax | Tables | Meaning |
+| --- | --- | --- |
+| `qname(...)` | Request, response, `node_host` | Match the query name using `suffix:`, `keyword:`, `full:`, `regex:`, `geosite:`, or a bare suffix. |
+| `cname(...)` | Response | Match the answer's CNAME targets with the same matcher forms as `qname`. |
+| `qtype(type, ...)` | Request, response, `node_host` | Match QTYPE names or numeric codes. |
+| `qclass(in, ch, hs, any, ...)` | Request, response, `node_host` | Match QCLASS names or numeric codes. |
+| `sip(IP, CIDR, ...)` | Request, `node_host` | Match the logical client source. |
+| `ingress(transparent, bind, internal, api)` | Request, `node_host` | Match the query origin. |
+| `subtag(tag, ...)` | `node_host` only | Match subscription tags: exact, `keyword:`, or `regex:`, case-sensitive. |
+| `upstream(name, ...)` | Response | Match the leaf upstream that produced the answer; names are ASCII-lowercased. |
+| `resp_ip(IP, CIDR, geoip: name, ...)` | Response | Match any answer IP against a CIDR or GeoIP set. |
+| `rcode(noerror, formerr, servfail, nxdomain, notimp, refused, ...)` | Response | Match the response code by name or numeric value. |
+| `has_resp` | Response | Match when a response wire exists. |
+| `has_wanted_ans` | Response | Match when the response contains a record of the queried QTYPE. |
+
+`sip` and `subtag` are false under negation when no source or subscription tag exists. `qname`, `qtype`, `qclass`, `sip` and `ingress` are the request-side predicates; `cname`, `upstream`, `resp_ip`, `rcode`, `has_resp` and `has_wanted_ans` are response-only. A `node_host` rule also sees the indexed host's subscription tags; `subtag` is rejected in client routing.
+
+### Cache block
+
+`cache {}` sets the flat cache policy and cannot be combined with legacy cache scalars or declared twice. Defaults: `size: 10000`, `ttl: 0`, `neg_ttl: 300`, `stale_ttl: 30`, `stale_retention: 3600`, `persist: true`. Changing the effective size requires restart.
+
+| Field | Meaning |
+| --- | --- |
+| `size` | Maximum answer entries; must be positive and follows the shard and byte-budget rules of [`max_cache_size`](#max_cache_size). |
+| `ttl` | Cache and reply TTL in seconds for positive NOERROR answers with records; `0` uses the minimum non-OPT wire TTL. A resolver `ttl` stage clamps the answer TTL instead; otherwise `fixed_domain_ttl` overrides this value. |
+| `neg_ttl` | Cap for NXDOMAIN, SERVFAIL and NODATA lifetimes. |
+| `stale_ttl` | TTL written into served-stale positive answers; `0` keeps cached wire TTLs. |
+| `stale_retention` | Seconds an expired positive or NODATA answer stays eligible for serve-stale. |
+| `persist` | Whether positive cache writes notify [`store_dns`](./experimental.md) persistence. |
+
+Without a `cache {}` block, the legacy cache defaults apply, including the 600-second fixed TTL. `cache(off)` bypasses reuse; `project(off)` independently inhibits routing updates. Pure `prefer` or `project` wrappers share a cache entry; different resolution chains do not. Tier 2 `reject` and `drop_qtype` never cache or clear routing facts. A legacy response `reject` publishes a synthetic answer, but cache eligibility uses the original upstream response; for example, an upstream REFUSED rendered as an empty NOERROR stays uncached. `reply` defaults to no projection and never clears a family.
+
 ## Fields
 
 | Key | Default | Meaning |
@@ -50,13 +148,16 @@ dns {
 | `use_host` | `omitted` (`false`) | Repeatable hosts source: `true` or the path `/etc/hosts` reads standard hosts syntax, and any other path reads an OxiDNS-compatible rule file. See [`use_host`](#hosts-snapshot-use_host). |
 | `client_subnet` | `omitted` (`""`) | Optional EDNS Client Subnet preset for named upstreams: IPv4, IPv4 CIDR, `auto` or `auto(IPv4)`. See [`client_subnet`](#edns-client-subnet-client_subnet). |
 | `upstream { ... }` | `omitted` (`default: 'udp://223.5.5.5:53'`) | Named upstream servers, equivalent to the Clash configuration's `nameserver`; the first explicit block replaces the built-in entry. See [Upstreams](#upstreams). |
-| `routing { ... }` | `omitted` (no rules; request fallback `default`; response fallback `accept`) | Ordered request and response routing; the first matching rule wins. See [DNS routing](#dns-routing). |
+| `routing { ... }` | `omitted` (no rules; request fallback `default`; response fallback `accept`) | Tier 0 ordered `request` and `response` tables, or Tier 2 flat client rules; the first matching rule wins. See [DNS routing](#dns-routing) and [Resolver pipelines](#resolver-pipelines). |
+| `resolver { ... }` | `omitted` | Named resolver pipelines usable from request routing, Tier 2 rules, and other resolvers. See [Resolver pipelines](#resolver-pipelines). |
+| `node_host { ... }` | `omitted` | Node-host rule table for subscription node hostnames. See [Node server hosts](#node-server-hosts). |
+| `cache { ... }` | `omitted` | Flat cache policy; cannot be combined with legacy cache scalars. See [Cache block](#cache-block). |
 | `ipversion_prefer` | `omitted` (`both`) | Address-family preference for lookups and upstream dialing; an unparsable value keeps `both` and is reported as a diagnostic. See [`ipversion_prefer`](#ipversion_prefer). |
 | `optimistic_cache` | `omitted` (`true`) | Enables positive and negative cache reads and writes. See [`optimistic_cache`](#optimistic_cache). |
-| `optimistic_cache_ttl` | `omitted` (`600` seconds) | Fixed cache and wire TTL for every response except NXDOMAIN, SERVFAIL and NODATA; `0` uses the upstream's minimum TTL. See [`optimistic_cache_ttl`](#optimistic_cache_ttl). |
+| `optimistic_cache_ttl` | `omitted` (`600` seconds) | Fixed cache and wire TTL for cacheable positive NOERROR answers with records; `0` uses the upstream's minimum TTL. NXDOMAIN, SERVFAIL, NODATA and other response codes do not use it. See [`optimistic_cache_ttl`](#optimistic_cache_ttl). |
 | `optimistic_stale_reply_ttl` | `omitted` (`30` seconds) | TTL for served-stale positive answers; a non-zero value replaces every non-OPT RR TTL and `0` keeps cached policy-rewritten wire TTLs. See [`optimistic_stale_reply_ttl`](#optimistic_stale_reply_ttl). |
 | `max_cache_size` | `omitted` (`10000`) | Maximum number of cache entries, at most 100,000; it also sets the per-shard byte budget. See [`max_cache_size`](#max_cache_size). |
-| `fixed_domain_ttl { domain: seconds }` | `omitted` (empty) | Per-domain positive and NODATA TTL overrides; `0` disables caching for every response code. See [`fixed_domain_ttl`](#fixed_domain_ttl). |
+| `fixed_domain_ttl { domain: seconds }` | `omitted` (empty) | Per-domain positive and NODATA TTL overrides; `0` disables caching for every response code except a positive answer with a resolver `ttl` stage. See [`fixed_domain_ttl`](#fixed_domain_ttl). |
 
 All keys are optional. `omitted` in the Default column marks a key you may leave out; the parenthesized text is its default value or equivalent spelling. See [Parsing rules](#parsing-rules) for scalar extent, comments and accepted boolean spellings.
 
@@ -64,7 +165,7 @@ A SIGHUP reload rejects a change to the `bind` host, port or transport set as re
 
 ## Standalone listener (`bind`)
 
-The standalone listener uses ordinary, unmarked sockets in the host network namespace. Disabling it does not disable transparent TCP/UDP port-53 interception, which follows [traffic-rule ownership](./routing.md#outbound-targets-and-must).
+The standalone listener uses ordinary host-netns sockets. TUN and XDP with Host egress require the effective `global.so_mark_from_dae` before bind/listen (including readback); accepted TCP inherits it. Both prepare enabled bind addresses before capture. Standalone TUN DNS learns in its plain scope, even on loopback. With XDP Host, loopback clients use the active shared Host fact scope and other clients use a separate standalone scope. With no active Host egress, loopback DNS still serves without publishing Host facts. Persistent TCP rechecks admission per frame. Other XDP configurations, TC and ordinary embeddings keep their existing unmarked standalone path.
 
 | Value | Result |
 | --- | --- |
@@ -80,7 +181,7 @@ A bare hostname is invalid. The parser also rejects userinfo, paths, queries, fr
 
 Listener ownership is process-scoped. A SIGHUP reload accepts a semantically equivalent spelling but rejects any change to the host, port or transport set as restart-required. A wildcard or LAN-facing bind exposes an unauthenticated recursive resolver. Restrict source access with the host firewall and never publish it to an untrusted network.
 
-Listening on `:53` does not preempt LAN traffic policy: non-`must` LAN TCP/UDP53 queries use transparent honk DNS even when dnsmasq or `dns.bind` owns the socket. Host-loopback and explicit native `direct(must)` delivery can still reach that ordinary listener; see the [listener matrix](../design/dns.md#dns-ownership-state-machine).
+On TC, listening on `:53` does not preempt LAN traffic policy: non-`must` LAN TCP/UDP53 queries use transparent honk DNS even when dnsmasq or `dns.bind` owns the socket. Host-loopback and explicit native `direct(must)` delivery can still reach that ordinary listener; see the [listener matrix](../design/dns.md#dns-ownership-state-machine). TUN's standard local RPDB rule handles local destinations before capture; captured Direct uses Endpoint relay, not TC native delivery.
 
 ```dae
 dns {
@@ -113,7 +214,7 @@ keyword:internal 192.0.2.30
 regexp:^(foo|bar)\.example$ 192.0.2.40 # Shared address
 ```
 
-After hard `ipv4only`/`ipv6only` filtering, a known IN-class A or AAAA name takes precedence over request rules (including `reject`), cache lookup, and upstream exchange. If an address entry has no address in the requested family, honk returns NOERROR/NODATA without querying an upstream. Other classes and qtypes continue through the normal pipeline. Local address records use a 60-second TTL and hosts answers bypass honk's DNS cache.
+After hard `ipv4only`/`ipv6only` filtering, a known IN-class A or AAAA name takes precedence over request rules (including `reject`), cache lookup, and upstream exchange when no request plan uses a `hosts` stage. A `hosts` stage instead consults the snapshot at its position in the plan. If an address entry has no address in the requested family, honk returns NOERROR/NODATA without querying an upstream. Other classes and qtypes continue through the normal pipeline. Local address records use a 60-second TTL; a directly selected address rule clamps it with the plan `ttl` stage, while a `hosts` address branch inside `fallback` or `parallel` keeps 60 seconds. Hosts address answers bypass honk's DNS cache.
 
 As a honk extension to the OxiDNS format, a rule may name exactly one domain instead of addresses. The name then becomes an alias of that domain:
 
@@ -166,11 +267,11 @@ upstream {
 }
 ```
 
-Upstream declaration names preserve their spelling. The request and response dae action parsers trim the token and apply Rust `to_lowercase()` before they recognize a keyword or produce an upstream target. Lookup then compares that lowercased target exactly with the preserved declaration name. Use lowercase declaration names (for example, `alidns`) so mixed-case dae actions resolve predictably. Legacy structured targets are not normalized and are matched verbatim.
+Upstream and resolver names are ASCII-lowercased before lookup. The request and response action parsers trim and lowercase the token before they recognize a keyword or produce a target. Structured legacy targets and declarations are also ASCII-lowercased. Write lowercase names such as `alidns`. In dae syntax, two upstream declarations that differ only by case conflict.
 
 Whole-config validation checks every effective named request and response rule or fallback against the declarations. It runs at startup and on reload. Parse-only loading APIs accept unresolved names for callers that do not validate the whole configuration. The first explicit `upstream` block replaces the built-in `default`: retain a declaration named `default`, select a declared fallback, or use a terminal request fallback such as `reject` or `asis`. A catch-all request rule does not waive fallback validation.
 
-Later `upstream` blocks append to the first. When a name is declared more than once, the last declaration is used.
+Later `upstream` blocks append to the first. Without resolver pipelines, a repeated name uses the last declaration. With `resolver`, `node_host`, flat `routing` or `cache {}`, duplicate upstream or resolver names are `dns-name-conflict` errors.
 
 ### URI schemes and defaults
 
@@ -232,7 +333,7 @@ A group with an [`exit`](./groups.md#exit) carries TCP, DoT, DoH and proxied UDP
 
 ## DNS routing
 
-`routing` contains ordered `request` and `response` rules. The first matching rule wins. Arguments inside one condition are OR-ed; conditions joined with `&&` are AND-ed. Prefix a condition with `!` to negate it.
+`routing.request` and `routing.response` hold the legacy Tier 0/1 tables. Tier 2 replaces them with flat rules directly under `routing`; see [Resolver pipelines](#resolver-pipelines) for its predicates and stages. The first matching rule wins. Arguments inside one condition are OR-ed; conditions joined with `&&` are AND-ed. Prefix a condition with `!` to negate it.
 
 In request and response rules, single or double quotes protect `,`, `)`, `&&`, `->`, `#`, and `//` inside matcher arguments. Only an unquoted token-head `#` starts a comment, after a space or tab; glued hashes remain data. `//` is not a comment. Trailing slash-comment text omits the malformed rule with `legacy-slash-comment`. Replace it with `#`. A quoted QTYPE list such as `qtype('a,aaaa')` still selects both types with `legacy-quoted-list`. Prefer bare or individually quoted items.
 
@@ -252,7 +353,7 @@ Put each complete call and action on one physical line. Incomplete nonblank line
 | `qtype(a, aaaa, ...)` | Request and response | Match QTYPE names or a numeric `u16`. Recognized names are `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `PTR`, `SOA`, `SRV`, `HTTPS`, `SVCB`, `ANY`, and `*`. `*` is an alias for `ANY`, not a wildcard. |
 | `sip(192.168.50.1, 100.64.0.0/10, 2001:db8::/32)` | Request only | Match the logical client source against any listed IP host or CIDR. |
 | `subtag(MyAirport, keyword: Air, regex: ^Paid)` | Request only | Match the subscription tags of a [node server host](#node-server-hosts) lookup: exact, `keyword:` or `regex:`, case-sensitive. |
-| `upstream(name, ...)` | Response only | Match the upstream that produced the current response. Names compare exactly and, unlike action targets, are not lowercased. |
+| `upstream(name, ...)` | Response only | Match the leaf upstream that produced the current response. Names are ASCII-lowercased like declarations. |
 | `ip(192.0.2.0/24, geoip: private, ...)` | Response only | Match when any answer IP belongs to a listed CIDR or GeoIP set. |
 
 `qname` matches the lowercase query name without a trailing dot. `full:` and `suffix:` patterns are lowercased, but a trailing dot in a pattern is kept and never matches. `keyword:` and `regex:` patterns are case-sensitive; write them in lowercase or add `(?i)`.
@@ -282,7 +383,7 @@ DNS `sip()` and `ip()` share one IP-or-CIDR decoder. Bare IPv4 and IPv6 addresse
 
 ### Node server hosts
 
-Node server hosts resolve through `global.bootstrap_resolver`, then `/etc/hosts` and the system nameserver, not through DNS routing. A request rule containing `subtag(...)` instead claims the server hosts, including XHTTP download hosts, of nodes from matching subscriptions:
+In Tier 0/1, a request rule containing `subtag(...)` can claim matching subscription node hostnames, including XHTTP download hosts:
 
 ```dae
 dns {
@@ -300,17 +401,19 @@ dns {
 ```
 
 - A chain has no server hostname of its own. Its physical hops keep their own subscription tags.
-- Only `subtag()` rules are evaluated for node hosts; ordinary rules, the fallback and unmatched hosts still use the bootstrap resolver. Other queries carry no subscription, so `subtag()` and `!subtag()` are false for them.
+- Legacy request fallback does not claim a node. In `node_host`, an explicit fallback claims only indexed physical node hosts; omitting it leaves unmatched names to bootstrap. Static nodes have no subscription: neither `subtag` nor its negation matches.
 - A claimed lookup queries only the selected upstream, honors `strategy` and `use_host`, and skips the cache and response rules. It never falls back, so its failure fails the physical node or probe connection.
 - A claim applies to the hostname. It is not an end-to-end policy for the download destination. A download's preliminary URL lookup for routing is best effort; proxied URL domains are still resolved by the proxy, while that proxy's own node-server lookup obeys the rule. Downloads using an explicit bootstrap resolver bypass the hook.
 - Tags attach to the hostname, not the node. Nodes from different subscriptions that share a hostname share the union of their tags, so the first matching rule picks one upstream for that hostname.
-- The rule may combine only with `qname()` and must select an upstream whose every declaration is `-> direct`. Otherwise validation fails with `subtag-dns-condition`, `subtag-dns-action` or `subtag-dns-upstream-route`.
+- A legacy `subtag` rule permits only `qname` companions. All reachable leaf declarations of a `node_host` target must explicitly use `-> direct`. ECS, deadlines, parallel and fallback are allowed; cache, view, hosts, reply and response stages are not.
 - The upstream's own hostname, ECH discovery and the offline `delay` subcommand still use the bootstrap resolver.
 - A host matching a `use_host` [alias](#hosts-snapshot-use_host) resolves to its target instead. If the alias chain ends at an address entry, it resolves to those addresses. Otherwise it resolves as a node host with that name would: through a `subtag()` rule claiming the target, or else bootstrap. A direct address entry matching the original hostname does not claim it through this hook. An address entry at the end of an alias chain is used. Every claimed lookup, including a local address result or a bootstrap target, obeys DNS runtime admission and cancellation. Once the target/subtag path is selected, its failure is authoritative. A reload that removes the alias before the lookup runs resolves the original host as if it had no alias.
 - Aliases are matched against every hostname that reaches the bootstrap resolver, not only node server hosts. That includes the URL host of a subscription, geodata or external UI download that names no explicit bootstrap resolver. It also includes a SOCKS5 node's UDP relay host, and the bootstrap fallback of health checks, latency tests, connectivity probes and internal name resolution. DNS upstream hostnames and ECH discovery do not reach the hook.
-- Each DNS generation precomputes node-host policy outcomes, including nonmatching hosts, from the subscription tags and ordered rules. Native flow traces report `partial` with `not_instrumented` when consuming these outcomes. The node-host rule decision is not captured.
+- Recorded flows show the pinned node-host decision, including indexed misses, aliases and authoritative errors. `bootstrap::query_ech_config` uses the global bootstrap resolver directly, not this table.
 
 ### Request actions
+
+These actions belong to Tier 0/1 request tables. Tier 2 target stages are listed under [Stages](#stages).
 
 | Action | Result |
 | --- | --- |
@@ -321,11 +424,15 @@ dns {
 
 Both routing blocks accept `default:` as a legacy alias for `fallback:`.
 
-A source-aware lookup made for an admitted flow carries no intercepted DNS-server destination. If its request policy selects `asis`, resolution fails closed; it never falls through to the compatibility/default upstream.
+A source-aware lookup carries no intercepted DNS-server destination. Ordinary lookups that need `asis` fail closed. Only sniffed-domain verification may retry the particular A or AAAA query that lacked a destination, through the configured request `fallback` if it can reach a named upstream for that type. The retry bypasses the shared cache and does not publish routing facts. It does not use bootstrap DNS or pick the first upstream.
+
+Verification never sends that extra query for private, loopback, link-local, unspecified, multicast, limited broadcast or shared (`100.64.0.0/10`) destinations, including IPv4-mapped addresses. An exact same-family answer is `matched`; a missing original destination with no permitted retry is `unavailable`. After any retry, an answer for the other family alone is `failed`, not grounds for trusting the sniffed name.
 
 Native `direct(must)` bypass differs from `asis` re-querying; see [DNS source/NAT and projection caveats](../design/dns.md#ingress-paths).
 
 ### Response actions
+
+These actions belong to Tier 0/1 response tables. Tier 2 response tables use the same predicates and target stages listed under [Resolver pipelines](#resolver-pipelines).
 
 | Action | Result |
 | --- | --- |
@@ -365,13 +472,15 @@ In a preference mode, both families remain queryable. For a non-preferred A/AAAA
 
 ### Bootstrap dial order
 
-The same strategy controls upstream bootstrap queries and dial order for an upstream hostname. Domain-upstream bootstrap addresses are cached per DNS generation (TTL clamped to 30–300 seconds, with stale fallback and invalidation on network changes or full DNS cache flush; see [upstream bootstrap resolution and caching](../design/dns.md#upstream-bootstrap-resolution-and-caching)). `both` and `preferipv4` dial IPv4 first; `preferipv6` dials IPv6 first. Within each family, honk promotes the most recently succeeded address without overriding the preferred family. TCP, DoT, DoH, DoQ, DoH3, and proxied DNS try subsequent addresses after a failed dial. Direct UDP uses its one retry for the other family before another address in the same family, then reuses the successful socket. The compatibility-only `ipv4only` and `ipv6only` strategies query and dial only that family for upstream hostnames.
+Put only an IPv6 literal inside brackets, for example `[2001:db8::1]:853`. Named upstreams in one pool reuse positive addresses for 5–300 s. Bootstrap sends and retries count toward the same 12-attempt execution limit as the DNS exchange; one resolver round reserves two socket credits even in a single-family mode.
+
+The same strategy orders bootstrap-resolved addresses for an upstream hostname. `both` and `preferipv4` dial IPv4 first; `preferipv6` dials IPv6 first. TCP, DoT, DoH, DoQ, DoH3, and proxied DNS try subsequent addresses after a failed dial. Direct UDP uses its one retry for the other family before another address in the same family, then reuses the successful socket. The compatibility-only `ipv4only` and `ipv6only` strategies filter upstream dial candidates to that family.
 
 ## Cache and fixed TTL
 
 ### optimistic_cache
 
-Enables positive and negative cache reads and writes. Defaults to `true`; with `false`, replies keep upstream TTLs.
+Enables positive and negative cache reads and writes. Defaults to `true`; with `false`, no cache reads or writes occur and replies keep upstream TTLs unless a pipeline `ttl` stage sets bounds.
 
 ```dae
 dns {
@@ -381,7 +490,7 @@ dns {
 
 ### optimistic_cache_ttl
 
-Sets the cache lifetime and the returned RR TTLs for every response except NXDOMAIN, SERVFAIL and NODATA; those three follow [Negative answers](#negative-answers). Defaults to `600` seconds. `0` uses the upstream's minimum TTL. The value is decimal seconds only: `10m` emits a diagnostic and selects `60`, not `600`.
+Sets the cache lifetime and the returned RR TTLs for cacheable positive NOERROR answers with records. NXDOMAIN, SERVFAIL and NODATA follow [Negative answers](#negative-answers); other response codes are not cached. Defaults to `600` seconds. `0` uses the upstream's minimum TTL. The value is decimal seconds only: `10m` emits a diagnostic and selects `60`, not `600`.
 
 ```dae
 dns {
@@ -411,7 +520,7 @@ dns {
 
 ### fixed_domain_ttl
 
-Overrides the positive and NODATA TTL for one domain, applied before `optimistic_cache_ttl`. Empty by default. `0` disables caching for every response code, including NXDOMAIN and SERVFAIL. Keys match one exact name, written in lowercase without a trailing dot, and they do not cover subdomains.
+Overrides the positive and NODATA TTL for one domain, applied before `optimistic_cache_ttl`. Empty by default. `0` disables caching for every response code, including NXDOMAIN and SERVFAIL, unless a resolver `ttl` stage clamps a positive answer. Keys match one exact name, written in lowercase without a trailing dot, and they do not cover subdomains.
 
 For example, `www.example.com` needs its own entry:
 
@@ -430,27 +539,27 @@ Each fixed TTL requires exactly one unsigned 32-bit decimal scalar. Bare and quo
 
 ### Cache entries and expiry
 
-Request routing runs before cache lookup. Clients share a cache entry only when their queries are identical apart from the transaction ID. The queries must also arrive through the same ingress type and select the same DNS policy and the same upstream or `asis` destination. The raw client source is not part of the key. Preferred-family rendering still retains source metadata, so source-dependent sibling policy cannot leak through foreground singleflight.
+Request routing runs before cache lookup. Clients share a cache entry only when their queries are identical apart from the transaction ID. The queries must also arrive through the same ingress profile and select the same resolved plan and DNS policy (plus the `asis` destination when used). The raw client source is not part of the key. Preferred-family rendering still retains source metadata, so source-dependent sibling policy cannot leak through foreground singleflight.
 
 With `optimistic_cache_ttl: 0` and no `fixed_domain_ttl` override, a positive NOERROR answer uses the minimum TTL across all non-OPT answer, authority, and additional records. A cached answer has every non-OPT record TTL rewritten to that minimum. If any such TTL is zero, honk does not cache the response and supersedes the exact cache slot. That prevents either an old address or an older negative from returning. A nonzero configured or fixed TTL still overrides that zero.
 
-honk rewrites reply TTLs only for a response it caches. An uncacheable query or `optimistic_cache: false` leaves upstream TTLs unchanged. Failure codes other than NXDOMAIN and SERVFAIL, such as REFUSED, follow `optimistic_cache_ttl` and are cached for 600 seconds by default.
+honk rewrites reply TTLs when it retains a cacheable positive answer or a resolver `ttl` stage clamps a positive answer. An uncacheable query, or `optimistic_cache: false` without a `ttl` stage, keeps upstream TTLs. Response codes other than NOERROR, SERVFAIL and NXDOMAIN, such as REFUSED, are not cached.
 
-Cache lifetime selection uses the original upstream answer's class, response code, and TTL even when response-policy `reject` replaces the reply with synthetic NOERROR. A rejected REFUSED therefore keeps the failure-code TTL rules. A rejected positive NOERROR uses its original TTLs when no configured or fixed override applies.
+For legacy response routing: Cache lifetime selection uses the original upstream answer's class, response code, and TTL even when response-policy `reject` replaces the reply with synthetic NOERROR. A rejected positive NOERROR uses its original TTLs when no configured or fixed override applies; a rejected failure code is not cached.
 
 Cache hits do not count down wire record TTLs. Supersession affects memory only. It does not delete a saved persistence row.
 
 ### Negative answers
 
-NXDOMAIN is cached for `min(SOA TTL, SOA MINIMUM, 300)` seconds. Missing SOA or a zero SOA lifetime prevents caching and removes the existing positive and negative values for the exact cache key, so an old address cannot return as stale. A foreground result replaces whichever publication is present. A refresh removes only the revision it started from. `fixed_domain_ttl: 0` prevents caching without removing an existing entry. SERVFAIL otherwise retains its SOA-derived lifetime, defaulting to 60 seconds and clamped to `1..=300`.
+NXDOMAIN is cached for `min(SOA TTL, SOA MINIMUM, neg_ttl)` seconds, with `neg_ttl` defaulting to `300`. Missing SOA or a zero SOA lifetime prevents caching and removes the existing positive and negative values for the exact cache key, so an old address cannot return as stale. A foreground result replaces whichever publication is present. A refresh removes only the revision it started from. `fixed_domain_ttl: 0` prevents caching without removing an existing entry. SERVFAIL otherwise retains its SOA-derived lifetime, defaulting to 60 seconds and clamped to `1..=neg_ttl`.
 
-NODATA here means NOERROR with no answer records (`ANCOUNT=0`). A nonempty answer, including a CNAME/DNAME-only answer, remains positive. NODATA retains its full wire response in the positive slot for `min(SOA TTL, SOA MINIMUM, 300)` seconds. A nonzero `fixed_domain_ttl` takes precedence over both SOA and the cap, including when SOA is absent. Without that override, missing SOA or zero lifetime supersedes the exact slot without caching, just as for NXDOMAIN.
+NODATA here means NOERROR with no answer records (`ANCOUNT=0`). A nonempty answer, including a CNAME/DNAME-only answer, remains positive. NODATA retains its full wire response in the positive slot for `min(SOA TTL, SOA MINIMUM, neg_ttl)` seconds. A nonzero `fixed_domain_ttl` takes precedence over both SOA and the cap, including when SOA is absent. Without that override, missing SOA or zero lifetime supersedes the exact slot without caching, just as for NXDOMAIN.
 
-Cached NODATA remains eligible for serve-stale. The stale rewrite changes the SOA record TTL, not SOA MINIMUM. A response-policy `reject` applied to upstream NODATA produces an empty NOERROR wire. Its cache lifetime follows the same TTL rules using the rejected answer's SOA, not the synthetic wire. Subsequent requests reuse the synthetic response for that lifetime.
+For legacy response routing: Cached NODATA remains eligible for serve-stale. The stale rewrite changes the SOA record TTL, not SOA MINIMUM. A response-policy `reject` applied to upstream NODATA produces an empty NOERROR wire. Its cache lifetime follows the same TTL rules using the rejected answer's SOA, not the synthetic wire. Subsequent requests reuse the synthetic response for that lifetime.
 
 ### Serve-stale and refresh
 
-Expired answers, including cached NODATA, stay available for serve-stale for one hour unless evicted. `optimistic_stale_reply_ttl` sets the reply TTL, not this window. A cache hit with at most `max(original TTL / 10, 1)` seconds left starts one background refresh.
+Expired answers, including cached NODATA, stay available for serve-stale for `stale_retention` seconds (default `3600`) unless evicted. `optimistic_stale_reply_ttl` or `stale_ttl` sets the reply TTL, not this window. A cache hit with at most `max(original TTL / 10, 1)` seconds left starts one background refresh.
 
 ### Routing projection
 
@@ -488,7 +597,7 @@ Effective request selection follows this precedence:
 2. Otherwise, nonempty legacy `rules` are converted. Their verbatim legacy fallback wins even over a separately populated new-style fallback.
 3. Without either rule set, use the configured request routing. Only when its fallback is `Upstream("default")` does a legacy fallback other than `""`, `"upstream"`, or `"default"` replace it.
 
-The `"upstream"` sentinel is ignored only in the third branch; with legacy rules it is an ordinary named target requiring a declaration. Legacy targets are matched exactly, without dae action normalization.
+The `"upstream"` sentinel is ignored only in the third branch; with legacy rules it is an ordinary named target requiring a declaration. Legacy structured targets are ASCII-lowercased and matched as names, without keyword interpretation.
 
 Validation diagnostics preserve original field paths: new-style rules and fallbacks use `dns.routing.request.rules[i].action` and `dns.routing.request.fallback`; converted legacy rules use `dns.routing.rules[i].upstream`; converted or promoted fallbacks use `dns.routing.fallback`. With active legacy rules, an undeclared default `upstream` fallback reports `missing-dns-fallback`, an undeclared empty fallback reports `empty-dns-fallback`, and other undeclared targets report `unknown-dns-upstream`. These diagnostics retain field paths but do not echo target names or list declared names. Omitting the legacy fallback is equivalent to explicitly setting `upstream`; either remains valid when that upstream is declared. Empty and `upstream` sentinels remain ignored when no legacy rules are active.
 

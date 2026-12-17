@@ -14,9 +14,11 @@ Enable the opt-in `native-api` Cargo feature with `--features native-api` (or `n
 
 The listener stays disabled until you enable [`experimental.native_api`](./experimental.md#native_api). The configuration format is still `.dae`: source administration edits the `-c` files. With `--store db`, source administration records revisions in a SQLite configuration db instead; see [Configuration db](#configuration-db---store-db).
 
-The native contract covers authentication, node and provider management, geodata and automatic-policy overrides. It follows [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f) and adds local extensions such as `read_only_reason` and geodata cron schedules. The locally tested contract is `crates/honk-core/tests/fixtures/native_api_openapi.yaml`. Native runtime mode stays gated, and honk does not advertise `full_transparency`.
+The native contract covers authentication, node and provider management, geodata and automatic-policy overrides. It follows [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f) and adds local extensions such as `read_only_reason` and geodata cron schedules. The locally tested contract is `crates/honk-core/tests/fixtures/native_api_openapi.yaml`. `GET` and `PUT /api/v1/x-honk/runtime/mode` expose runtime mode. The advertised profile is `base`. Full kernel transparency (`full_transparency`) is unavailable.
 
-Source administration needs a captured `.dae` startup. Writes also need `config_write` and either a nonempty secret or `password_auth`. Check current capabilities and source permissions instead of inferring availability from route names.
+On Linux and Android, with the `embedded` feature, `EmbeddedEngine::api_router()` serves the same routes in process without binding an HTTP listener or applying listener credentials. While no bare TUN is attached, `GET /api/v1/runtime` reports `lifecycle.state: "standby"`. Rejected standby commands keep that state; the standby loop publishes `failed` only when command dispatch returns `false`, for example when an accepted reload loses its supervisor handoff. If stored configuration admission fails, the router enters recovery and serves only `GET /api/v1/runtime` as `{"lifecycle":"recovery"}`, `GET /api/v1/x-honk/config/revisions`, `POST /api/v1/config/validate`, and `POST /api/v1/x-honk/config/revisions/{number}/activate`; activating a revision starts live operation.
+
+Over the HTTP listener, source administration needs a captured `.dae` startup. Writes also need `config_write` and either a nonempty secret or `password_auth`. The embedded in-process profile is trusted and uses its stored revisions without those listener credentials. Check current capabilities and source permissions instead of inferring availability from route names.
 
 | Method | Path | Meaning |
 | --- | --- | --- |
@@ -26,18 +28,19 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/auth/logout` | Revoke the authenticated password-mode session. |
 | GET | `/api/v1/version` | Native contract identity, the engine's build version, and the build's commit and target; the build timestamp is always null. |
 | GET | `/api/v1/capabilities` | Implemented resources and request limits. |
-| GET | `/api/v1/runtime?detail=summary\|full` | Engine phase, accepted generation and independently timestamped visible userspace traffic. |
+| GET | `/api/v1/runtime?detail=summary\|full` | Engine phase, accepted generation, nullable `mode` and independently timestamped userspace traffic. |
 | GET | `/api/v1/runtime/outbounds` | Full-width per-kind outbound counters from the shared statistics lifetime. |
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
-| GET | `/api/v1/runtime/traffic/history`, `/api/v1/runtime/memory/history` | Bounded samples; optional `window_seconds` and `max_points`, each 1–600 and default 600. |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
+| GET | `/api/v1/runtime/traffic/history` | Traffic samples and window peaks. `window_seconds` is 1–3600 (default 3600). `max_points` is 1–600 (default 600). |
+| GET | `/api/v1/runtime/memory/history` | Memory samples. Both parameters are 1–600 and default to 600. |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
-| POST | `/api/v1/nodes` | Create a main-source node from `{name,link}`; 201 only after activation. |
+| POST | `/api/v1/nodes` | Create a main-source inline node with `{name,link}` or a chain with `{name,hops}`. Returns 201 after activation. |
 | GET | `/api/v1/nodes/{id}` | One node in the list projection; unknown IDs return 404. |
-| DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node; return `{deleted:0\|1}` after activation. |
+| DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node or chain. Returns `{deleted:0\|1}`. |
 | GET | `/api/v1/groups`, `/api/v1/groups/{groupId}` | Read-only group observations, direct members, config revision and captured health; the list follows configuration order. |
-| GET | `/api/v1/groups/{groupId}/config` | The group's `policy` and `config` with the config revision as `ETag`. |
+| GET | `/api/v1/groups/{groupId}/config` | Read `{name,policy,config}` with the accepted revision as the `ETag`. |
 | PUT | `/api/v1/groups/{groupId}/selection` | Select one direct member for `tcp`, `udp` or `both`. |
 | DELETE | `/api/v1/groups/{groupId}/selection` | Clear an automatic group's pin for `tcp`, `udp` or `both`. |
 | PATCH | `/api/v1/groups/{groupId}/config` | Restricted source-owned JSON Patch with the group's accepted revision. |
@@ -46,19 +49,27 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/providers/{id}/refresh` | Fetch, admit and publish a configured provider through an operation. |
 | POST | `/api/v1/providers` | Create an unfetched main-source subscription from `{name,kind:"subscription",url}` plus optional `update_interval`, `user_agent` and `cache`. |
 | DELETE | `/api/v1/providers/{id}` | Remove a main-source HTTP(S) subscription and its loaded nodes. |
-| GET | `/api/v1/geodata` | Read retained metadata of the assets that traffic or DNS routing loaded. |
+| GET | `/api/v1/geodata` | Loaded traffic and DNS assets and the `updating` flag. |
 | POST | `/api/v1/geodata/update` | Download configured assets, validate all candidates and activate verified bytes through an operation. |
 | DELETE | `/api/v1/connections/{connection_id}`, `/api/v1/connections` | Close exact userspace owners; bulk requires a filter or `all=true`. |
 | POST | `/api/v1/dns/query` | Live diagnostic query. |
 | GET | `/api/v1/dns/cache`, `/api/v1/dns/log` | Exact cache inspection and retained client outcomes. |
 | DELETE | `/api/v1/dns/cache/{entry_id}`, `/api/v1/dns/cache` | Invalidate one exact incarnation, or a name and optional types. |
-| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache and domain-upstream bootstrap caches with acknowledged persistence fencing. |
+| POST | `/api/v1/dns/cache/flush` | Invalidate the DNS cache with acknowledged persistence fencing. |
 | POST | `/api/v1/routing/trace` | Generation-pinned simulation with `resolve: "none"`. |
-| GET | `/api/v1/rules` | Complete generation-scoped rule dictionary including fallback. |
-| GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
+| GET | `/api/v1/rules` | Generation-scoped rule dictionary and byte counts, including the fallback row. |
+| GET | `/api/v1/dns/rules` | Running generation's DNS rules: legacy request and response lists, flat `routing` and `node_host` tables, and resolver response tables. |
 | GET | `/api/v1/logs` | Sanitized structured-log SSE, separate from Clash logs and native events. |
-| GET, PATCH | `/api/v1/runtime/settings` | Read or atomically merge supported transient recorder settings. |
-| GET, PUT | `/api/v1/x-honk/runtime/mode` | Gated with `404 capability_not_supported` pending a complete failure contract. |
+| GET, PATCH | `/api/v1/runtime/settings` | Read or update recorder settings and available persistent geodata and subscription settings. |
+| GET, PUT | `/api/v1/x-honk/runtime/mode` | Read or atomically publish the mode and optional typed Global target. |
+| GET | `/api/v1/x-honk/config/export` | Download the accepted configuration as `portable` (default) or `archive`. |
+| POST | `/api/v1/x-honk/config/import` | Re-read the `-c` tree into a new db revision through a reload operation. |
+| GET | `/api/v1/x-honk/config/revisions` | List stored db revisions, newest first, without content. |
+| GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | Read stored revision files or set the revision name. |
+| POST | `/api/v1/x-honk/config/revisions/{number}/activate` | Validate and activate a stored revision; normal activation records a new revision, while embedded recovery moves `head` to the existing revision. |
+| PATCH | `/api/v1/x-honk/providers/{provider_id}` | Edit a main-source HTTP(S) subscription. |
+| GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily byte totals. |
+| GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | Export a representable single-hop proxy node. |
 | GET | `/api/v1/datapath?detail=summary\|full` | Bounded backend-owned observations; default `summary`. |
 | GET | `/api/v1/events` | Bounded authenticated SSE invalidations with filter-bound resumable cursors. |
 | GET | `/api/v1/config`, `/api/v1/config/sources/{source_id}` | Authenticated accepted source metadata and content, with listener-secret values masked. |
@@ -75,8 +86,10 @@ The connection routes return the same data to admitted anonymous loopback reques
 
 | Parameter | Default | Values |
 | --- | --- | --- |
-| `detail` | `summary` | `summary` omits `src`, `dst` and `domain`; `full` includes them. Unknown domains are null. |
+| `detail` | `summary` | `summary` omits `src`, `src_mac`, `dst` and `domain`; `full` includes them. Unknown domains are null. |
 | `type` | `all` | `all`, `tcp`, `udp` |
+| `src` | — | Exact source IP without a port |
+| `mac` | — | Exact source MAC, case insensitive: `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff` or `aabbccddeeff` |
 | `limit` | 100 | 1–1000, shared by TCP and UDP |
 
 Requesting `detail=full` does not grant elevated permissions. The API rejects unknown parameters and repeated single-value parameters.
@@ -84,16 +97,20 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 `GET /connections?detail=full` returns this shape:
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":"aa:bb:cc:dd:ee:ff","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
-`total_tcp` and `total_udp` count matching rows before the limit. `src`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
+`total_tcp` and `total_udp` count matching rows before the limit. `src`, `src_mac`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
+
+`src_mac` is the lowercase, colon-separated MAC captured at admission, or `null` if the handoff or packet snapshot has no reliable source MAC. A return path alone is not proof. Unknown MACs never match `mac`. The filter works even in summary mode. Mixed separators and malformed values return 400.
+
+`owner_uid` is a nullable SafeUInt (0–4294967294). An embedder can install a blocking OS UID resolver. The engine queries it asynchronously for the original TCP or UDP tuple. `started_at` uses retained flow evidence when available and otherwise the UTC time of connection registration, including when flow recording is off. An in-process router caller must hold the guard returned by `enable_connection_tracking()` for as long as it needs tracking.
 
 Filters apply before totals and the combined limit, so totals include every matching visible row. Rows appear newest registered first, with lexical ID order breaking ties.
 
 IPv4-mapped IPv6 sources compare as IPv4.
 
-`outbound` reports the group or action chosen at routing time. It is not the current leaf, and honk does not rebuild it from later state. With recording enabled, `flow_id`, the captured root-first group and leaf IDs, the first-observation UTC time and the domain provenance point to retained evidence. Missing or evicted evidence remains unknown.
+`outbound` reports the group or action chosen at routing time. It is not the current leaf, and honk does not rebuild it from later state. With recording enabled, `flow_id`, `chain`, the first-observation UTC time, and rule and domain provenance point to retained evidence. `chain` lists the selected root-first group IDs and leaf ID; `chain_source` is `evaluation` when routing recorded the selection and `unknown` otherwise. Missing or evicted evidence remains unknown.
 
 Captured userspace rule IDs use the same generation identity as `/rules` and the routing trace. honk never reconstructs kernel-final provenance. Per-connection rates stay null.
 
@@ -109,11 +126,12 @@ Counts that have a bound stay JSON numbers. `process.cpu_percent` is null until 
 
 `last_reload` reports the outcome of completed API reloads.
 
-`GET /runtime` accepts `detail=summary` (the default) or `full`. The response has `observed_at`, `instance_id`, `lifecycle`, `generation`, `datapath`, `traffic`, `process`, `last_reload` and `degradations`:
+`GET /runtime` accepts `detail=summary` (the default) or `full`. The response has `observed_at`, `instance_id`, `mode`, `lifecycle`, `generation`, `datapath`, `traffic`, `process`, `last_reload` and `degradations`:
 
 | Field | Contents |
 | --- | --- |
-| `lifecycle` | `state`, UTC `started_at`, and `uptime_seconds` as a decimal string. `state` is `starting`, `running`, `reloading`, `degraded`, `draining` or `failed`. |
+| `lifecycle` | `state`, UTC `started_at`, and `uptime_seconds` as a decimal string. `state` is `starting`, `running`, `reloading`, `degraded`, `draining` or `failed`; embedded builds report `standby` while no bare TUN is attached, or `failed` after a failed standby control command. |
+| `mode` | `rule`, `direct` or `global`. Null until a mode owner is installed. |
 | `generation` | `active_id`, nullable `config_revision`, `state` (`active` or `reloading`) and nullable `activated_at` |
 | `datapath` | `kind`, `state`, `visibility` and `ebpf`, as in [`GET /datapath`](#connection-closing-mode-and-datapath-lifecycle) summary |
 | `traffic` | `scope: "visible"`, `observed_by: "userspace"`, `counter_since`, `sampled_at`, `connections` (`tcp`, `udp`, `total`), `bytes` (`upload`, `download`) and `rates` (null, or `window_seconds` with `upload_bytes_per_second` and `download_bytes_per_second`). Before the first sample, `sampled_at`, counts, bytes and `rates` are null. |
@@ -138,7 +156,7 @@ Adding, changing or clearing an entry publishes `runtime.updated`.
 | `persistence` | The state database could not be opened or reset at startup. | Restart |
 | `state_cache` | The state database's cache tables could not be opened. | Restart |
 | `quic_probe` | A Score group needs QUIC probes, but the startup target or client is unavailable; see below. | Clears when an applied configuration has no Score group, or on restart once the target resolves. |
-| `pname_routing` | A rule uses `pname()`, but cgroup v2 hooks are absent or only thread names are available. | Every configuration application |
+| `pname_routing` | A rule uses `pname()`, but only reduced, Host-only or no process-name support is available. | Every configuration application |
 | `iface_watch` | The real backend could not subscribe to rtnetlink or register polling. | Restart |
 | `interface_binding` | A configured `lan_interface` or `wan_interface` entry is not fully bound. | Clears automatically when every entry is bound. |
 | `udp_trace` | Kernel UDP receive tracing is unavailable during flow recording. | Every UDP listener start |
@@ -149,9 +167,11 @@ For `quic_probe`, the startup target or client failed in one of these ways:
 - Its host does not resolve.
 - The QUIC client cannot be built.
 
-The probe target is chosen at startup. Reason `restart_required` means a reload added a Score group to a process that started without one.
+Adding the first Score group by reload enables probes against the configured target. Removing the last Score group clears its degradation. A rejected reload changes neither.
 
-For `pname_routing`, absent hooks leave `pname()` conditions without a process name: positive conditions never match, and negated conditions always match. Reason `comm_fallback` means conditions use the thread name instead of argv.
+For `pname_routing`, `pname_routing_reduced` with reason `comm_fallback` means conditions use the thread name instead of argv. `pname_routing_disabled` with reason `cgroup_unavailable` means process names are unavailable because cgroup hooks are missing or XDP Host capture is off. `pname()` conditions then see no process name: positive conditions never match, and negated conditions always match.
+
+For an admitted packet Host source, process support is Host-only, not a global capability: code `pname_routing_host_only` has reason `host_only`, or `host_only_comm_fallback` when only thread names are available. Plain records and Host records missing a usable name retain the same Missing/negation behavior.
 
 With `iface_watch`, reconciliation runs every 60 seconds without event notifications. Its code is `interface_watcher_disabled`; its reason is `subscribe_failed` or `poll_setup_failed`.
 
@@ -251,7 +271,7 @@ An admitted token-mode discovery response, with `links` shortened:
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` also contains `config`, `config_validate`, `runtime_outbounds`, `traffic_history`, `memory_history`, `logs`, `providers`, `rules`, `geodata`, `auth_setup` and `auth_logout`, and the `x-honk` object also has `config_import` and `config_revisions`. The `auth_*` links are null in token mode.
+`links` also contains `config`, `config_validate`, `runtime_outbounds`, `traffic_history`, `memory_history`, `logs`, `providers`, `rules`, `geodata`, `auth_setup` and `auth_logout`. `links.x-honk` contains `config_export`, `config_import`, `config_revisions`, `config_revision`, `node_share_link`, `provider_edit`, `runtime_usage`, `runtime_mode`. The `auth_*` links are null in token mode.
 
 `GET /version` returns:
 
@@ -386,7 +406,7 @@ A flow page is `{instance_id,observed_at,coverage,dropped_records,flows,next_cur
 `GET /flows/{flow_id}` returns one row with `input` and `trace`. List rows carry `input` only with `detail=full` and never carry `trace`:
 
 ```json
-{"id":"flow-id","instance_id":"instance","revision":1,"network":"tcp","state":"observed","pname":null,"connection_id":null,"outbound":null,"chain":[],"chain_source":"unknown","rule_id":null,"rule_generation_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"observed_by":"userspace","started_at":"2026-11-13T00:00:00Z","ended_at":null,"trace_status":"partial","input":{"src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"domain_source":null,"pid":null,"process_path":null,"src_mac":null,"ingress":null,"domain_rule_ids":null,"dscp":null,"mark":null},"trace":{"status":"partial","missing":["not_instrumented"],"steps":[]}}
+{"id":"flow-id","instance_id":"instance","revision":1,"network":"tcp","state":"observed","pname":null,"connection_id":null,"outbound":null,"chain":[],"chain_source":"unknown","rule_id":null,"rule_generation_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"observed_by":"userspace","started_at":"2026-11-13T00:00:00Z","ended_at":null,"trace_status":"partial","input":{"src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"domain_source":null,"pid":null,"uid":null,"process_path":null,"src_mac":null,"ingress":null,"domain_rule_ids":null,"dscp":null,"mark":null},"trace":{"status":"partial","missing":["not_instrumented"],"steps":[]}}
 ```
 
 `trace.missing` reasons are `not_instrumented`, `started_late`, `buffer_overflow` and `redacted`. Each step has `seq`, `observed_at`, nullable `elapsed_us` and `generation_id`, `evidence`, `stage` and `data`. `stage` is `input`, `route`, `dns`, `datapath`, `dial_mode`, `reroute`, `outbound` or `connection`, and selects the fields of `data`.
@@ -414,33 +434,49 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `444a9e4f6c8d35617cc36590e9d3fb985a164c8fb898cc70696ad1de66b1d0ab`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819`.
 
 The fixture pin does not identify a published frontend release.
 
 Node reads accept `group_id`, `limit` (1–1000) and `cursor`. `group_id` filters by direct membership, not by recursive leaves. Node pages freeze observations in up to eight snapshots; a snapshot lives for 30 seconds and the set is bounded to 4 MiB.
 
-`limit` defaults to 100. The page is `{observed_at,nodes,next_cursor}` with no `total`. `next_cursor` is null on the last page. A node row has `id` (UUID), `name`, `protocol`, nullable `stream_transport` (XHTTP only), nullable `subscription_tag`, `provider_id`, `group_ids` (direct containing groups) and `health`. `provider_id` is the subscription ID, `"inline"` for a configured node, or null for `direct` and `block`.
+`limit` defaults to 100. The page is `{observed_at,nodes,next_cursor}` with no `total`. `next_cursor` is null on the last page. A node row has `id` (UUID), `name`, `protocol`, nullable `stream_transport`, nullable `subscription_tag`, `provider_id`, `group_ids` (direct containing groups) and `health`. `provider_id` is the subscription ID, `"inline"` for a configured node, or null for `direct` and `block`.
+
+Both list and detail rows expose nullable `server` (host), `port` (number) and `tls` (boolean). `tls` is true for Hysteria2, TUIC, Juicity and AnyTLS, follows TLS or REALITY for Trojan, VMess and VLESS, and is false for Shadowsocks, SOCKS5 and WireGuard. All three fields are null for builtins and chains. Only chains return `hops`, an entry-first array of hop names. Displayed hosts and hop names mask listener secrets.
 
 A page that cannot fit returns `503 snapshot_unavailable` with `Retry-After`. An unrecognised node cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
-The group list returns summary rows. A group's detail view carries `config_revision` but no `ETag`. `GET /groups/{groupId}/config` returns `{policy, config}` with that revision as a quoted `ETag`. Group IDs are random process-lifetime identities. A reload or reorder that keeps the name retains them. Removing and re-adding a group creates new IDs, and a restart requires rediscovery.
+The group list returns summary rows. A group's detail view carries `config_revision` but no `ETag`. `GET /groups/{groupId}/config` returns `{name, policy, config}` with that revision as a quoted `ETag`. Group IDs are random process-lifetime identities. A reload or reorder that keeps the name retains them. Removing and re-adding a group creates new IDs, and a restart requires rediscovery.
 
 Group IDs are not positional configuration UUIDs or name hashes.
 
 | Group view | Fields |
 | --- | --- |
-| List row | `id`, `name`, nullable `icon`, `config_revision`, `policy` (`kind`, `native`), `member_count`, `selection` (`tcp_member_id`, `udp_member_id`, each nullable) |
+| List row | `id`, `name`, nullable `icon` and `exit`, `config_revision`, `policy` (`kind`, `native`), `member_count`, `selection` (`tcp_member_id`, `udp_member_id`, each nullable) |
 | Detail | `id`, `name`, `icon`, `config_revision`, `policy`, `members`, `config`, `runtime`, `capabilities` |
-| `members[]` | `id`, `name`, `kind` (`node` or `group`) |
-| `config` | `default_member_id`, `final_outbound`, `check_url`, `check_interval`, `tolerance`, `idle_timeout`, `interrupt_connections` |
-| `runtime` | `selection` (`tcp`, `udp`) and `health` |
+| `members[]` | `id`, `name`, `kind` (`node` or `group`); Score detail adds `coverage` and the five leaf fields below |
+| `config` | `member_ids`, `default_member_id`, nullable `exit`, `final_outbound`, `check_url`, `check_interval`, `tolerance`, `idle_timeout`, `interrupt_connections`, `tcp_udp_affinity` |
+| `runtime` | `selection` (`tcp`, `udp`) and `health`, plus `score` for Score groups |
 | Runtime selection | Null or `{member_id,resolved_leaf_node_id,source}`; `source` is `runtime`, `override`, `health` or `policy` |
 | `capabilities` | `can_select`, `can_override`, `supports_nested_groups`, `mutable_config`, `probe_transports` |
 
 `config.check_interval` is read-only: periodic checks use the global interval, and zero reads as null.
 
-A group's [`exit`](./groups.md#exit) is set only in the configuration file: the group document does not show it, and no patch path changes it.
+A group's `exit` appears in list rows and as `config.exit` in detail and config responses. PATCH `/config/exit` sets or clears it. [Group exit semantics](./groups.md#exit)
+
+For Score groups, `runtime.score` contains four UInt64 decimal strings summed across TCP and UDP (`connections_started`, `trials_succeeded`, `trials_failed`, `trials_cancelled`). Its `coverage` contains four SafeUInt numbers (`candidates`, `evaluated`, `unevaluated`, `pending`) from the TCP verification snapshot, using UDP if TCP has none. Each direct member's `coverage` is `{state,usable,question}`. The state is `evaluated`, `pending`, `unevaluated` or `excluded`.
+
+Only `GET /api/v1/groups/{id}` for a Score group adds the fields below. They are absent from lists, other policies and the configuration/PATCH document.
+
+| Field | Meaning |
+| --- | --- |
+| `runtime.score.last_switch_reason`, `last_switch_at` | Reason and UTC RFC3339 time of the same winner change: `initial`, `failover`, `wave_promotion`, `dial_promotion`, `slow_escape`, `canary_rollback` or `reload_eviction`. Both are null until a change. The latest monotonic event wins; TCP wins a tie. An unchanged reload is not a switch. |
+| `runtime.score.canary_rollbacks` | Saturating TCP + UDP count, as a UInt64 decimal string. An empty ranking does not reset it or the last switch. |
+| `members[].probe_rtt_ms`, `fail_streak` | Measured probe RTT in whole milliseconds (not dial RTT) and the leaf’s consecutive failures; nullable SafeUInt numbers. |
+| `members[].sustained_tx_bps`, `sustained_rx_bps` | Transmit and receive rates separately, in **bits/s** (internal bytes/s × 8, saturated), as UInt64 decimal strings. A direction without a sample or at least 120 seconds old is null. |
+| `members[].avoided_targets` | Count of distinct target entries for this leaf with at least two faults and a last fault less than 600 seconds ago. Zero means a known empty set. |
+
+Leaf fields are siblings of `coverage` and follow its network. If both rankings are empty, registered TCP leaves still report their retained data. An unregistered leaf or a subgroup has null leaf fields; subgroup coverage is still aggregated. No business host, IP, port, key, hash or probe source is exported. Existing configured check URLs and health observations are unchanged.
 
 These display values use the same listener-secret mask as source and flow displays:
 
@@ -480,7 +516,7 @@ When the table is full, replacement is second-chance rather than strict least-re
 
 On an automatic group (`can_override: true`), the write pins the member and sets `source: override`. A pin acts like a Selector choice, so an unavailable pinned member is not replaced by a sibling. Pins are runtime-only: honk never persists them, and every configuration activation clears them, including a subscription refresh that changes nodes.
 
-An unchanged or empty refresh activates nothing and keeps the pins, and health checks keep running. One owner validates both networks before publishing `both`. A TCP-only write leaves UDP unchanged.
+An unchanged or empty refresh activates nothing and keeps the pins, and health checks keep running. One owner validates both networks before publishing `both`. A TCP-only write preserves UDP pins. Unpinned automatic UDP selection can follow TCP.
 
 Writes serialize with manager replacement, update existing persistence and warm consumers, and return the committed `selection_revision` and the actual `connections_interrupted`. Clash writes both networks and displays the TCP projection. With `interrupt_connections: true`, affected pre-transition transports are closed by their captured group path and network, not by deleting tracker rows or matching today's leaf names.
 
@@ -512,7 +548,11 @@ Operation members other than `op`, `path`, `from` and `value` are ignored. A bod
 | `/config/tolerance` | Nonnegative safe integer milliseconds or null; only URLTest accepts non-null values |
 | `/config/idle_timeout` | Nonnegative safe integer seconds or null (1800 seconds) |
 | `/config/interrupt_connections` | Boolean or null |
+| `/config/tcp_udp_affinity` | Boolean or null |
 | `/config/check_url` | Null or a URL meeting the requirements below |
+| `/name` | New, nonempty group name that can be used in declarations and references. Reserved or conflicting names are rejected. |
+| `/config/exit` | Exit node name, or `null` to clear it. |
+| `/config/member_ids` | Nonempty list of distinct direct node UUIDs or child group IDs. |
 
 `check_url` must:
 
@@ -527,7 +567,7 @@ Only URLTest groups report or accept `tolerance`. Other policies report null and
 
 `remove` is accepted. A patch that switches the policy to URLTest may set `tolerance`.
 
-Removing a field or setting it to null restores its dae default. If the source omits `tolerance` or `interrupt_connections`, GET reports null. The engine still applies `global.check_tolerance` or the default `interrupt_connections: false`.
+Removing a nullable scalar or setting it to null restores its dae default. `/name` and `/config/member_ids` reject removal and null. If the source omits `tolerance` or `interrupt_connections`, GET reports null. The engine still applies `global.check_tolerance` or the default `interrupt_connections: false`. GET always includes `config.tcp_udp_affinity`: null means omitted (effective `true`). PATCH accepts a boolean; null or remove restores omission. Explicit `true` and omission have distinct config revisions.
 
 | Failure | HTTP status |
 | --- | --- |
@@ -543,7 +583,9 @@ It does not edit the group in memory. The accepted group and config revision is 
 
 A provider publication racing after the write can leave `written:true,committed:false`. No rollback is promised. A group ETag is not a source-file SHA-256.
 
-Icons, names, filters and membership are not PATCH fields. Edit their authorized source instead.
+A rename rewrites parsed group declarations and references across accepted sources, including routing, DNS detours and other groups. A read-only referenced source or a protected detour requiring restart returns `422 unsupported_value` before any write. Use the new `group_id` from the completed operation.
+
+Writing `/config/member_ids` replaces all previous `filter:` lines, including `subtag` and regular expressions, with explicit filters for the requested members. Before writing, honk checks that the assembled direct membership matches the requested set and that the default is still valid. Edit the source for icons or dynamic filter expressions.
 
 ### Native events
 
@@ -606,13 +648,15 @@ Reattaching a client starts a fresh boundary.
 
 `GET /runtime/outbounds` returns `{observed_at,counter_since,outbounds}`. Each row has `name`, `kind`, numeric `active_connections`, and decimal-string `total_connections`, `upload_bytes`, `download_bytes` and `errors`.
 
-`GET /runtime/memory` returns `observed_at`, `process` (`rss_bytes`), `cgroup` and `kernel`. `cgroup` is null or has `scope`, `current_bytes`, `limit_bytes` and `events` (`high`, `oom`, `oom_kill`). All byte and event values are decimal strings or null.
+`GET /runtime/memory` returns `observed_at`, `process` (`rss_bytes`), `cgroup` and `kernel`. `cgroup` is null or has `scope` (`service`, `shared` or `unknown`), `current_bytes`, `limit_bytes` and `events` (`high`, `oom`, `oom_kill`). `kernel` is null or `{ebpf_bytes, sampled_at}`. All byte and event values are decimal strings or null.
 
 Both history routes return `{observed_at,window_seconds,sampled_every_seconds,samples}`. Traffic samples have `sampled_at`, `upload_bytes_per_second`, `download_bytes_per_second` and nullable numeric `connections`. Memory samples have `sampled_at`, `rss_bytes`, `cgroup_current_bytes` and `kernel_ebpf_bytes`. Other sample values are decimal strings or null.
 
+Traffic history also returns top-level `peak_upload_bytes_per_second` and `peak_download_bytes_per_second`. Each is the highest non-null rate in the full window before thinning, as a UInt64 decimal string, or null if no rate was observed in that direction.
+
 Counters share the engine's existing statistics lifetime and survive a reload. A dashboard or listener request does not reset them.
 
-Traffic and memory histories use the existing one-second sampler and skip missed ticks; they do not run a task per client. Each enabled ring retains at most 600 points for 600 seconds, even with no clients. Restart clears it.
+The one-second sampler skips missed ticks and records even without clients. The traffic ring retains up to 3600 points for 3600 seconds, and the memory ring up to 600 for 600 seconds. Each window defaults to its retention period. `max_points` defaults to 600 for both. Restart clears both rings.
 
 `record_traffic: false` or `record_memory: false` disables the corresponding history capability. The buffer is released on restart, without disabling current observations. History selects actual samples in the requested window. If thinning is needed, it uses the smallest stride that fits `max_points`, anchored at the newest sample, and returns oldest first.
 
@@ -622,9 +666,9 @@ Traffic and memory histories use the existing one-second sampler and skip missed
 
 RSS comes from `/proc/self/status`. Cgroup-v2 membership and mount discovery select the actual `memory.current`, `memory.max` and `memory.events` files. Unreadable or unknown values are null, not zero or substituted RSS.
 
-An unlimited `memory.max` also has a null limit. Cgroup scope is `unknown`. Process and cgroup usage overlap and must not be added together.
+An unlimited `memory.max` also has a null `limit_bytes`. `scope` is `service` when honk is the only process in a leaf cgroup with no child cgroups, `shared` when another process or child cgroup is present, and `unknown` when membership cannot be read. Process and cgroup usage overlap and must not be added together.
 
-`runtime_memory.metrics` in capabilities lists the metrics read so far: it starts with those readable at startup, and later samples add names without removing any. `kernel` is null and kernel-memory accounting is not advertised.
+`runtime_memory.metrics` in capabilities lists the metrics read so far: it starts with those readable at startup, and later samples add names without removing any. `kernel` is null when honk has no BPF object with readable fdinfo memlock; once one is readable, `kernel.ebpf_bytes` also appears in `metrics` and sums memlock once per kernel object. It is not process or cgroup memory.
 
 ### Accepted configuration and reload operations
 
@@ -632,7 +676,7 @@ The source manager requires a genuine `.dae` startup captured by the file loader
 
 `GET /config` describes the accepted snapshot, not a fresh disk scan. It reports opaque source IDs, exact-byte SHA-256 hashes, main and include kinds, write permissions and safe diagnostics. Source `path` and rule `file` keep canonical entry-directory-relative names, such as `config.d/routing.dae`. Source `absolute_path` also exposes the canonical absolute path.
 
-`GET /config` returns `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`. Each source has `id`, `path`, `kind` (`main` or `include`), `content_sha256`, `content`, `bytes`, `line_count`, `writable` and `loaded_at`. A read-only source adds `read_only_reason`. File mode adds `absolute_path`. `GET /config/sources/{source_id}` returns one source object without `writable`, `read_only_reason` and `loaded_at`.
+`GET /config` returns `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`. Each source has `id`, `path`, `kind` (`main` or `include`), `content_sha256`, `content`, `bytes`, `line_count`, `writable` and `loaded_at`. In the list, `parent_source_id` names the direct including source and is null for the main file. A read-only source adds `read_only_reason`. File mode adds `absolute_path`. `GET /config/sources/{source_id}` returns one source object without `parent_source_id`, `writable`, `read_only_reason` and `loaded_at`.
 
 Source hashes, configuration revision and runtime generation are distinct.
 Accepting a comments-only change advances the revision without requiring a new
@@ -654,6 +698,8 @@ With `config_write: true` and either a nonempty secret or `password_auth`, the a
 Subscription and generated sources are not writable. Ordinary include glob ordering, entry-root confinement, duplicate or cycle rejection and no-match semantics remain unchanged. Saving does not flatten or reformat other files.
 
 A refused configuration write names its cause in `details.reason`, merged with any other details such as `stage`. Non-object details are preserved under `value`. The `code`, `message` and HTTP status do not change.
+
+Full admission also checks the selected datapath configuration before durable file or database mutation. A backend change requires restart. On XDP, changes to `lan`, `wan` or `host` interfaces, effective `xsk` mode, effective `workers` count or effective `dns_projection` require restart; omitted and explicit `zerocopy` are equivalent. `poll_mode` and `busy_poll` remain reloadable. Any TUN setup change requires restart. This validates configuration policy, not physical device capabilities.
 
 Each response names the first failed check:
 
@@ -693,8 +739,6 @@ A source listed by `GET /config` with `writable: false` names its first failed c
 | `listener_secret_source` | The source declares a listener secret. |
 | `listener_secret_in_content` | The source contains a listener-secret value. |
 
-`GET /config/sources/{source_id}` omits `read_only_reason`, `writable` and `loaded_at`.
-
 A source that contains a listener-secret value stays read-only, and honk keeps running. At startup and each accepted reload, including no-op reloads, honk logs one WARN per such source. This includes secret-declaring sources and applies even when configuration writes are disabled.
 
 The warning includes the source ID and the path masked as in the listing. A secret that no source contains makes the source writable again.
@@ -703,7 +747,7 @@ Validation takes JSON `{"mode":"syntax","sources":[{"id":"candidate","content":"
 
 An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they only label diagnostics. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
 
-A native diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. `line` and byte `column` are null when the diagnostic cannot be placed exactly in a source. `span` is null.
+A diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.
 
 Full mode overlays the first document on the configured entry file, resolves additional `.dae` paths within its authorized entry root, and checks real local dependencies. They are cached subscriptions, geodata, hosts and ECH material. A never-fetched subscription is admitted with a warning and no cached nodes. If the same fetch already has active nodes, they can still be rebased.
 
@@ -827,7 +871,7 @@ Db mode runs without the Clash API: a non-empty `experimental.clash_api.external
 
 Startup and API re-import compare configured values after restoring stripped credentials and reconciling parser-generated group and provider IDs and parse timestamps. Derived node identities, endpoints, group definitions and subscription fetch settings still participate in the strict comparison.
 
-Listener secrets are stored apart from the revisions and never returned. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A source that contains a stored secret value is refused. Responses and the `--without-secrets` export mask both stored values.
+Listener secrets are stored separately from revisions. An authenticated HTTP archive export can restore them. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A source that contains a stored secret value is refused. Ordinary source reads and the `--without-secrets` CLI export mask stored values.
 
 In db mode source `absolute_path` is omitted, source paths are labels rather than files, and `If-Match` covers the stored source bytes.
 
@@ -843,14 +887,30 @@ Between publishing new accepted sources and completing their durable record, `st
 
 The coordinator awaits blocking SQLite promotion before finishing the operation, processing its next mutation or acknowledging shutdown.
 
-These routes and fields are honk extensions, so they live under `x-honk` (contract: Engine extensions). `GET /config` carries `x-honk.store {kind, revision, parent, recorded}`, where `kind` is `file` or `db`. Capabilities add `config.x-honk.store` and `resources.x-honk` entries `config_export {available}`, `config_import {available, replace_required}` and `config_revisions {available, can_activate, max_revisions}`.
+`GET /config` reports `x-honk.store {kind,revision,parent,recorded}`, where `kind` is `file` or `db`. Capabilities report `config.x-honk.store` and the following fields under `resources.x-honk`.
 
-Admitted discovery links them in `links.x-honk`. The paths below are under `/api/v1/x-honk`.
+| Resource | Fields |
+| --- | --- |
+| `config_export` | `available` |
+| `config_import` | `available, replace_required` |
+| `config_revisions` | `available, can_activate, max_revisions` |
+| `config_revision` | `available, can_rename` |
+| `node_share_link` | `available` |
+| `provider_edit` | `available` |
+| `runtime_usage` | `available, retention_days` |
+| `runtime_mode` | `available, writable` |
 
-- `GET /config/export` returns the accepted sources as one inlined document. The response is `text/plain; charset=utf-8` with `Content-Disposition: attachment; filename="honk-r<n>.dae"` (`honk.dae` in file mode), a strong `ETag` over the body and `Cache-Control: no-store`. Listener secrets are left out. When any were omitted, the body starts with `# listener secrets omitted`; add them back before running the file. Available in both modes.
+Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
+
+- `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener secrets in db mode. An archive containing any effective or superseded listener secret requires a bearer credential or password session (`403 permission_denied` for anonymous loopback). Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded db revision or `honk.dae` otherwise.
 - `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
-- `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
-- `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
+- `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
+- `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
+- `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. In the embedded recovery router, activation instead moves `head` to revision `n` without recording a new revision. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
+- `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
+- `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. The response has `observed_at`, `granularity`, `tz_offset_minutes`, `retention_days` and `buckets`. Buckets are ascending and include pending samples; the array is empty when no stored or pending usage exists. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
+- `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
+- `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
 
 In file mode, import and the revision routes return `404 capability_not_supported`.
 
@@ -955,6 +1015,7 @@ The body is limited to 4096 bytes. A larger body returns `413 request_too_large`
 | `type` | Body | Optional nonempty array of up to eight distinct record types; default `["A"]`. More types return `413 request_too_large`. |
 | `cache_mode` | Body | `normal` (default) or `bypass` |
 | `upstream` | Body | Configured upstream name, including an otherwise unreferenced upstream |
+| `resolver` | Body | Configured named resolver, ASCII case-insensitive; mutually exclusive with `upstream` (400). Unknown target: 422; paused: 503. |
 | `detail` | Query string | `summary` (default) or `full` |
 
 Supported types are A, AAAA, NS, CNAME, SOA, PTR, MX, TXT, SRV, SVCB, HTTPS and CAA.
@@ -976,7 +1037,7 @@ Full detail projects validated answer records. Per-type timeouts, refusals and e
 A `detail=full` response follows. The summary omits `answers`:
 
 ```json
-{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
+{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"resolver":"dns1","upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
 ```
 
 `route.source` is `default`, `dns.routing` or `forced`, and `route.rule` is nullable. `upstream` is null for cached results. `status` is the response code, or `TIMEOUT`, `REFUSED` or `ERROR` for a failed type.
@@ -991,7 +1052,7 @@ Valid root wire questions also use the ordinary strict DNS path. Non-UTF-8 label
 
 `GET /dns/cache` accepts `name`, `domain`, repeated `type`, `include_expired=false|true`, `detail`, `limit` (1–1000, default 100) and `cursor`. Reads neither promote LRU nor count hits. Up to eight immutable snapshots are bound to a filter and instance. They live for 30 seconds within an aggregate 8 MiB wire and metadata budget.
 
-`name` matches one exact name. `domain` matches a case-insensitive substring. The page is `{observed_at,coverage,entries,total,next_cursor,usage}`, where `total` counts matching entries. An entry is `{entry_id,domain,type,class,status,expires_at,stale_until}` with nullable `stale_until`. `detail=full` adds `answers`.
+`name` matches one exact name. `domain` matches a case-insensitive substring. The page is `{observed_at,coverage,entries,total,next_cursor,usage}`, where `total` counts matching entries. An entry is `{entry_id,domain,type,class,status,resolver,winning_view,expires_at,stale_until}` with nullable `stale_until`. `detail=full` adds `answers`. The resolver is the canonical identity saved in the entry. `winning_view` contains the winning branch’s `prefer` and `project`, before caller-specific overrides; neither changes when a later page is read after reload.
 
 Exhausted capacity returns `503 snapshot_unavailable` rather than clipping. An unrecognised cache cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
@@ -1005,9 +1066,11 @@ Eviction is per shard and also bounded by cached answer bytes, so a shard can ev
 
 `DELETE /dns/cache/{entry_id}` takes no body or query and returns `{deleted}`. `DELETE /dns/cache?name=...&type=A` takes no body and returns `{matched,deleted}`. Omit types to select all types for that name. `POST /dns/cache/flush` accepts an empty body or JSON `{}` and returns `{matched,deleted}`.
 
+A full flush (`All`) also invalidates bootstrap addresses and pending address lookups for the active upstream pool in O(1), even when the answer cache is empty. They are not counted as deleted answers. Deleting by name or entry ID leaves them intact.
+
 The common cache owner fences old foreground and refresh publications and queued persistent puts, then waits for persistence deletion acknowledgement. Old work cannot resurrect invalidated entries after success. Persistence errors propagate instead of reporting a successful flush.
 
-A full flush also marks domain-upstream bootstrap caches dirty (retaining stale fallback). Routing and domain maps are not cleared.
+Routing and domain maps are not cleared.
 
 `GET /dns/log` records each completed ordinary client DNS outcome once. It includes a known client socket and ingress, plus parseable refusals and errors. Native and Clash diagnostics and background refresh duplicates are excluded. `record_dns_log` defaults true and permits recording while its independent DNS-log demand is active, retaining at most 512 records and 8 MiB.
 
@@ -1041,6 +1104,8 @@ The response is a `simulation` pinned to one `instance_id` and `generation_id`, 
 
 `GET /rules` returns `{generation_id,rules,fallback}`. A rule has `rule_id`, `index`, `expression`, `outbound`, `must`, nullable `source` and `kind`; `fallback` is `{outbound,source}`.
 
+Every `rules[]` row, including the last `kind:"fallback"` row, also has decimal-string UInt64 `upload_bytes` and `download_bytes` attributed to the executed userspace rule in this generation. New generations start fresh counters. The top-level `fallback` only identifies its outbound and source.
+
 A trace is `{mode,instance_id,generation_id,observed_at,evaluations,dns}`. Each evaluation has nullable `dst_ip`, `decision`, nullable `outbound`, `missing_inputs` and `rules`. A rule evaluation is `{rule_id,expression,result,missing_inputs,conditions}` and a condition `{id,expression,result,missing_inputs}`; `result` is `matched`, `not_matched`, `indeterminate` or `skipped`.
 
 The fallback entry's `expression` is its source statement, such as `fallback: proxy`, or `fallback: <outbound>` when none is retained. Trace evaluations use `fallback: <outbound>`. If `/rules` or the trace cannot pin the router within its deadline, that request returns `503 snapshot_unavailable` with `Retry-After`.
@@ -1061,15 +1126,17 @@ Disk edits do not change either response until a reload is accepted. Rejected re
 
 ### DNS routing rules
 
-`GET /dns/rules` returns the `dns { routing { … } }` rules of the running generation as `{generation_id, request, response}`. It is read-only. Edit DNS rules through source PUT, as with `/rules`.
+`GET /dns/rules` returns `{generation_id, request, response, routing, node_host, resolvers}`. The legacy `request` and `response` lists retain their fallbacks. `routing` and `node_host` list flat declarations; each `resolvers` item has its name in `resolver` and its own `response` list. Pipeline rows carry `index`, `kind`, `expression`, `target` and nullable `source`; when the accepted parser located the statement, `source` includes its half-open UTF-8 byte `span` and `segments`. These are declarations, not executed predicates.
 
-Each list is in evaluation order and ends with exactly one `kind: "fallback"` entry. Entries carry `rule_id`, zero-based `index`, `expression`, `action`, `upstream`, `source` and `kind`. Request actions are `upstream`, `asis` and `reject`.
+The legacy `request` and `response` lists are in evaluation order and each ends with exactly one `kind: "fallback"` entry. Legacy entries carry `rule_id`, zero-based `index`, `expression`, `action`, `upstream`, `source` and `kind`. Request actions are `upstream`, `asis` and `reject`.
 
 Response actions are `accept`, `reject` and `requery`. For `upstream` and `requery`, `upstream` names the upstream the engine uses, lowercased. It is null for the other actions. `expression` is the whole statement as written, action included and trailing comment removed, such as `qname(suffix: example.com) -> AliDNS` or `fallback: googledns`.
 
-A fallback that the configuration does not write still appears, with the engine default action: `upstream` `default` for requests and `accept` for responses. Its expression is `fallback: <action>`, and its `source` is null. Rules the parser omits with a warning are not listed.
+Pipeline tables preserve declaration order and include a `kind: "fallback"` row only when the declaration provides one. When accepted source metadata locates a row, `expression` is the authored statement. Otherwise honk composes it from the parsed conditions, and renders a fallback row as `fallback: <target>`, where `target` is a serialized JSON string.
 
-`rule_id` is `{instance}:{generation}:dns_request:rule:{index}`, `{instance}:{generation}:dns_request:fallback`, or the same forms with `dns_response`. It is unique across both lists and changes with the generation, so address a rule by `generation_id` and `rule_id` together.
+In the legacy lists, a fallback that the configuration does not write still appears, with the engine default action: `upstream` `default` for requests and `accept` for responses. Its expression is `fallback: <action>`, and its `source` is null. Rules the parser omits with a warning do not appear.
+
+`rule_id` is `{instance}:{generation}:dns_request:rule:{index}`, `{instance}:{generation}:dns_request:fallback`, or the same forms with `dns_response`. It is unique across the legacy lists and changes with the generation, so address a rule by `generation_id` and `rule_id` together.
 
 `source` has the same shape as in `/rules`:
 
@@ -1079,8 +1146,10 @@ A fallback that the configuration does not write still appears, with the engine 
 | `file` | Display value matching that source's entry-relative `path` |
 | `line` | One-based line where the statement starts in that source |
 | `column` | One-based byte column where the statement starts in that source |
+| `span` | Half-open UTF-8 byte range of the whole statement in that source |
+| `segments` | Statement segments as half-open UTF-8 byte ranges; at least one |
 
-Rules without accepted source metadata have null `source` and an expression rendered from the parsed conditions. Both lists are returned whole, including fallback. `resources.dns_rules.max_rules` is at least 4096 and at least the larger running list size.
+Rules without accepted source metadata have null `source`, and their expression comes from the parsed conditions. honk returns legacy lists whole, including fallback; pipeline tables contain every declared rule and any declared fallback. `resources.dns_rules.max_rules` is at least 4096 and at least the largest running list size.
 
 A read that cannot pin the running configuration within five seconds returns `503 snapshot_unavailable` with `Retry-After`. Disk edits change the response only after a reload is accepted.
 
@@ -1089,6 +1158,8 @@ A read that cannot pin the running configuration within five seconds returns `50
 Provider GETs do no networking. Admitted anonymous loopback requests read the same provider data as bearer-authenticated requests. The list route accepts `limit` (1–1000, default 100) and `cursor`, with eight 30-second snapshots and 4 MiB aggregate retention.
 
 A page is `{providers,next_cursor}`. A provider has `id`, `name`, `kind` (`inline` or `subscription`), nullable `url_redacted`, `updated_at` and `expires_at`, `node_count`, `status` (`ok`, `stale` or `error`), `traffic` (null or `{upload_bytes,download_bytes,total_bytes}` as decimal strings), `last_error` (null or `{code,message,details}`) and `download` (the route object below, or null).
+
+Subscription rows include the last accepted `format` (`clash`, `sing_box`, `sip008`, `uri` or `records`, null until known) and the effective request `user_agent`, with listener-secret masking. Both fields are null for `inline`.
 
 A list that cannot fit returns `503 snapshot_unavailable` with `Retry-After`. An unrecognised provider cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
@@ -1123,7 +1194,7 @@ Subscription IDs remain UUIDs.
 
 ### Managed entries and geodata
 
-`POST /api/v1/nodes` accepts a link of 1–8192 characters. A longer declaration (for example XHTTP `extra` near its 16 KiB header bound) belongs in a configuration source edit. A link the engine rejects returns `422 unsupported_value` with the parser's static reason as `error.message`, such as `XHTTP xPaddingBytes must stay within 1-8192`, and `details.fields: ["name","link"]`.
+`POST /api/v1/nodes` accepts either `{name,link}` with a 1–8192 character link or `{name,hops}` with two to four ordered hop names, entry first. A longer declaration (for example XHTTP `extra` near its 16 KiB header bound) belongs in a configuration source edit. A link the engine rejects returns `422 unsupported_value` with the parser's static reason as `error.message`, such as `XHTTP xPaddingBytes must stay within 1-8192`, and `details.fields: ["name","link"]`.
 
 Submitted names, links and option values are never echoed, and nothing is written. `POST /api/v1/providers` reports a rejected subscription entry the same way. Other refusals keep the generic message.
 
@@ -1153,11 +1224,11 @@ The exact source specification stays deferred through unrelated edits and reload
 
 DELETE takes no body or query. Sending one returns `400 invalid_request`, and a body over the limit returns `413 request_too_large`, both without `Retry-After`. Unknown IDs return `{"deleted":0}` without a write.
 
-Successful removal returns `{"deleted":1}` only after activation. Builtins, chain nodes, subscription-derived nodes, declarations outside the main source and unsupported or ambiguous ownership return `404 capability_not_supported`. Static includes remain visible under `inline`.
+Successful removal returns `{"deleted":1}` only after activation. A main-source inline node or chain can be deleted. Builtins, subscription-derived nodes, declarations outside the main source and unsupported or ambiguous ownership return `404 capability_not_supported`. Static includes remain visible under `inline`.
 
-The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node that a group names as its `final` returns `409 state_conflict` with those group IDs in `details.groups`. Other still-referenced entries fail validation before writing.
+The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node referenced by a group's `final` or `exit`, or used as a chain hop, returns `409 state_conflict`. `details.groups` lists the groups and `details.chains` lists any referring chains. Other still-referenced entries fail validation before writing.
 
-A main source changed on disk after it was read returns `409 state_conflict`. Editing existing entries remains a source PUT. There is no PATCH endpoint for nodes or providers.
+A main source changed on disk after it was read returns `409 state_conflict`. Edit existing nodes and subscription URLs through source PUT. `PATCH /api/v1/x-honk/providers/{provider_id}` edits the other supported main-source subscription fields.
 
 These synchronous actions serialize with source PUT, Group PATCH and SIGHUP. They fence accepted revision, disk bytes and dependencies, but do not lock out arbitrary external editors. Safe failure details include `stage`, `written`, `durability_confirmed` and `committed`. These synchronous writes always carry `stage`, and `durability_confirmed` appears only when `written` is true.
 
@@ -1171,7 +1242,7 @@ The geodata route reports loaded asset metadata. Admitted anonymous loopback req
 
 Hash and size describe loaded bytes, not later disk edits. Unrecorded or differing modification times are null.
 
-`GET /geodata` returns `{observed_at,assets}`. An asset is `{kind,sha256,size_bytes,modified_at,source_redacted}`: `kind` is `geosite` or `geoip`, `size_bytes` is a decimal string, and `modified_at` and `source_redacted` are nullable. With an initialized geodata owner, each asset adds `fetched_url_redacted`, `verified` and `download_route`, and the response adds the update-status fields described below.
+`GET /geodata` returns `{observed_at,updating,assets}`. `updating` is true while a geodata update operation is active. Poll its operation ID for the final outcome. An asset is `{kind,sha256,size_bytes,modified_at,source_redacted}`: `kind` is `geosite` or `geoip`, `size_bytes` is a decimal string, and `modified_at` and `source_redacted` are nullable. With an initialized geodata owner, each asset adds `fetched_url_redacted`, `verified` and `download_route`, and the response adds the update-status fields described below.
 
 `source_redacted` keeps its compatibility field name. GET and successful operation results show the first download URL with these protections:
 
@@ -1371,9 +1442,9 @@ From the repository root, run `export HONK_DOONA_DIR=$(ci/fetch-doona.sh)`. The 
 
 1. Downloads both program archives from the pinned release.
 2. Checks each archive against its checksum.
-3. Checks for `THIRD-PARTY-NOTICES.txt` and every `LICENSES/` file named by that edition's `NOTICE`.
-4. Removes fonts and extracts standard into the requested directory, and lite into its `-lite` sibling.
-5. Prints only the standard directory.
+3. Extracts each archive into a temporary directory and removes `fonts/`.
+4. Checks for `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.txt` and every `LICENSES/` file named by `NOTICE`.
+5. Moves the standard edition into the requested directory and lite into its `-lite` sibling, then prints only the standard directory.
 
 `just lint` and `just test-ci` run the script when the variable is unset.
 
@@ -1408,33 +1479,36 @@ The logs capability advertises these limits as `max_buffered_records` and `reten
 
 When effective recording stops, retained logs are released and resume cursors expire.
 
-Like Clash `/logs`, capture always omits the `quinn::endpoint` target: its endpoint-driver ERROR duplicates carrier failures that honk reports with their own context.
+Like Clash `/logs`, capture omits `boringtun`: its handshake-retry and session-expiry lines carry no node name. The WireGuard driver reports those events with the node name.
 
 Use `Last-Event-ID` for resume. Logs have independent stream- and filter-bound cursors and, like `/events`, send ready → replay → live, retaining the supplied cursor on ready until replay advances it. Both reject expired, foreign or filter-changed cursors with `409 event_cursor_expired` before 200, allow 16 clients with 64 queued events each, disconnect full queues and send 15-second heartbeat comments.
 
 A new stream while all 16 slots are taken returns `503 temporarily_unavailable` with `Retry-After`. Retention shrink invalidates evicted cursors.
 
-`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Geodata is read separately and may reflect a concurrent update.
+`PATCH /runtime/settings` uses ordinary JSON merge semantics, for example `{"log":{"level":"debug","buffered_records":128},"flows":{"retention_seconds":60}}`. GET and successful PATCH return a coherent snapshot of recorder settings with `source: "config"|"runtime"`. Persistent geodata and subscription settings are read separately and may reflect a concurrent update.
 
 Supported fields are:
 
 | Field | Allowed value | Configured value |
 | --- | --- | --- |
 | `record_flows`, `record_logs`, `record_dns_log` | `"on"`, `"off"`, `"auto"` | `"auto"` |
-| `log.level` | `trace`, `debug`, `info`, `warn`, `error` | Configured native capture level |
+| `log.level` | `trace`, `debug`, `info`, `warn`, `error` | Configured `global.log_level` |
 | `log.buffered_records` | 64–512 | 512 |
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; not reset by activation |
+| `subscriptions.auto_update` | Boolean | `true`; stored in state db, not reset by activation |
 
-Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. Geodata credential admission precedes schema validation, so an anonymous request containing `geodata` returns `403 permission_denied` first.
+Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata` or `subscriptions` returns `403 permission_denied` before those settings are decoded.
 
-A field not listed in `resources.runtime_settings.fields` returns `422 unsupported_value` instead. This covers a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, and `geodata` without a state db or geodata owner. The full merge is validated before any store changes, and shrinking discards old records.
+With a state db, `resources.runtime_settings.fields` includes `subscriptions.auto_update`. `PATCH` with `{"subscriptions":{"auto_update":false}}` pauses automatic fetches while preserving subscription intervals, cached-node restore and manual refreshes. Without a db, an authenticated write returns `404 capability_not_supported`.
+
+`422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, and `geodata` without a state db or geodata owner. The full merge is validated before any store changes, and shrinking discards old records.
 
 The capabilities advertise the bounds, not the current values: `logs.min_buffered_records`, `dns_log.min_records` and `flows.min_flows` are 64, and the `flows` capability reports the largest `max_flows` (1024) and `retention_seconds` (300). A patched `log.level` also replaces the console and log file filters, including one from `RUST_LOG` or `--debug`. Clash `/logs` keeps its per-request level.
 
-Overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
+Recorder overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
 
 The top-level recorder fields accept `"on"` to keep a permitted recorder on, `"off"` to force it off, or `"auto"` to follow the corresponding independent flow, log or DNS-log demand. Omitted fields remain unchanged. Null is rejected.
 
@@ -1452,15 +1526,25 @@ A closing or failed close is not reported as a fabricated gone state or 404. Abs
 
 Unconfirmed retirement returns 503. Closing one shared XUDP view does not kill its carrier or siblings.
 
-Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, and `all=true|false`. Without a narrowing type or source filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
+Bulk DELETE combines `type=all|tcp|udp`, `src` and `mac` by intersection. A MAC alone suffices. Without `type=tcp`, `type=udp`, `src` or `mac`, pass `all=true`. This never overrides a filter or permits malformed MACs. `detail` and `limit` are invalid. The server selects once and rejects more than 1000 matches, including non-closable rows, with 413 before closing anything.
 
 Success returns `{closed,skipped}`. Vanished rows do not count as closed, and non-closable rows are skipped. A retirement failure returns 503 after every selected close has finished, with the `{closed,skipped}` counts in `error.details`.
 
 Those owners stay closed. Repeating an optional `Idempotency-Key` re-evaluates current owners. Synchronous close has no operation replay ledger.
 
-The native `x-honk` `runtime_mode` resource is unavailable: its pinned PUT contract omits lifecycle-conflict, owner-unavailable and backend-unavailable responses, and its capability does not distinguish reads from writes. GET, HEAD and PUT return `404 capability_not_supported`. No accepted modes are advertised.
+`GET /api/v1/x-honk/runtime/mode` returns `{mode,source,revision,writable,target}`. `source` is `config` or `runtime`. `target` is null or `{kind,id,name,available}` with a masked display name. `resources.x-honk.runtime_mode.available` indicates whether GET is available, and `writable` whether the engine can currently accept a change.
 
-The shared owner of mode, target and origin remains active for Clash when native is enabled, without cache restore or mode persistence. Startup and accepted explicit activation, including a no-op, reset to rule. Provider or network refresh preserves mode.
+`PUT` accepts `mode` (`rule`, `direct` or `global`) and an optional `target`, for example `{"mode":"global","target":{"kind":"group","id":"<group_id>"}}`. Use `kind:"node"` with a node UUID. When `target` is omitted or null, Global retains a valid pin or, with no prior pin, selects the first group and then the first node if there are no groups. The backend publishes mode and target in one write. A failed write preserves both and their revision.
+
+| Status | Meaning |
+| --- | --- |
+| 200 | GET or PUT succeeded. HEAD returns the GET headers. |
+| 404 `capability_not_supported` | The mode owner has not been installed. |
+| 409 `state_conflict` | A write conflicts with startup, draining, failure or shutdown. |
+| 422 `unsupported_value` | The mode or target is unsupported, or Global has no usable target. |
+| 503 `temporarily_unavailable` | The command channel is full or closed, flags are uninitialized, the datapath is unhealthy, or the backend write failed. |
+
+With native enabled, a single in-memory owner holds the mode and typed target, including in builds without `clash-api`. When present, Clash reads and writes the same state. Startup and accepted explicit activation (including a no-op) reset the mode to `rule`, the source to `config` and the target to null. Provider or network refresh preserves the mode.
 
 If the backend rejects the reset before commit, activation is rejected. After routing commit, it reports committed-degraded, retains the previous mode and source, and fences admission rather than claiming a reset. Global mode retains stable target identity: if refresh removes it, new traffic fails closed rather than selecting a same-named replacement.
 
@@ -1470,13 +1554,15 @@ If the backend rejects the reset before commit, activation is rejected. After ro
 
 Map capacity may be known while occupancy remains null. Attached hooks alone do not establish active admission, and `full_transparency` is never advertised.
 
-`GET /datapath` returns `{observed_at,kind,state,visibility,ebpf,errors}`. `ebpf` is null unless `kind` is `ebpf`. `detail=full` adds `ebpf.attachments` and `ebpf.maps`; the default `summary` omits them.
+`GET /datapath` returns `{observed_at,kind,state,visibility,ebpf,errors,x-honk}`. `ebpf` is null unless `kind` is `ebpf`; `x-honk.routing` is present only for `kind:"userspace"`. `detail=full` adds `ebpf.attachments` and `ebpf.maps`; the default `summary` omits them.
+
+For `kind:"userspace"` (PacketUserspace), an unhealthy datapath or observation error yields `degraded`; otherwise closed admission yields `disabled`, open admission with a verified routing generation yields `active`, and incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
 
 | Field | Values |
 | --- | --- |
-| `kind` | `ebpf`, `mock`, `unknown` |
+| `kind` | `ebpf`, `userspace`, `mock`, `unknown` |
 | `state` | `active`, `degraded`, `detached`, `disabled`, `unknown` |
-| `visibility` | `partial` for `ebpf`, otherwise `none` |
+| `visibility` | `partial` for `ebpf` and `userspace`, otherwise `none` |
 | `ebpf` | `backend: "real"`, `programs`, `hooks`, `routing`, `health`, nullable `last_error`, `checked_at` |
 | `ebpf.programs` | `loaded`, `not_loaded`, `error`, `unknown` |
 | `ebpf.hooks` | `attached`, `detached`, `partially_attached`, `unknown` |
@@ -1486,6 +1572,38 @@ Map capacity may be known while occupancy remains null. Attached hooks alone do 
 | `ebpf.maps` | `state` (`partial`, `error`, `unknown`) and `conn_state`: null or `{occupancy,capacity,occupancy_known}` |
 
 `errors[]` is `{code,message}` with `code` one of `program_observation_failed`, `hook_observation_incomplete`, `routing_observation_failed`, `admission_observation_failed`, `map_observation_failed` and `observation_limit_reached`.
+
+XDP publishes `x-honk.xdp` from the capture owner's latest observations. The summary view omits `queues` and `truncated`; `detail=full` includes every XDP field. Clash `GET /stats` exposes the same full projection as `xdp`. It is null until an XDP owner exists, including on TC/TUN deployments. The producer remains available independently of either HTTP feature. honk bounds each XDP projection to 64 KiB; `truncated: true` means only the first queues in admitted device/queue order fit, while `queue_count` retains the complete admitted count.
+
+`cross_worker_handoffs` counts packet envelopes enqueued to another worker, not deliveries. `handoffs[destination][kind]` splits packets and L3 bytes by destination worker (`0 <= destination < W`; the source is not recorded) and kind (0: ingress requiring classification, 1: Endpoint). For compatibility, a one-worker capture also returns a zero row for destination 1. `packets` and `l3_bytes` count successful enqueues; `refused` and `refused_l3_bytes` count a full shared cell pool or a destination queue that did not accept the envelope. Counters exclude L2, driver metadata and local traffic. These count handoffs, not TCP application bytes or unique packets. Compare deltas only within the same capture. `dispatch_dropped` counts packets whose owner selection failed for lack of memory; a full destination queue counts in `handoffs` instead.
+
+`handoff_edges[destination][kind]` splits refusals into `no_cell`, `mailbox_full` and `mailbox_closed` for each actual destination. `received` counts normal dequeues, not successful handling. `close_drained` counts envelopes discarded on close. Reconcile only when producers have stopped and mailboxes are empty: live counters and owner samples are not simultaneous.
+
+`worker_edges[worker]` contains cumulative decimal strings from existing owner turns (readiness, at most once a second during service, and before normal close). GET does not refresh them.
+
+- `ingress` separates local attempts, remote attempts and accepted enqueues by IP protocol. Fragments count before reassembly. RX and mailbox `WouldBlock` and `OutOfMemory` can overlap those attempts.
+- `tx.control` and `tx.bulk` distinguish first emissions, producer publications, missing peers, port pressure and scope reservation failures. `idle` means the funded scalar pull found no packet. `burst_empty_or_short_cancelled` counts unused reserved frames, not bursts.
+- `epoll` counts sleep aborts and actual sleep calls by earliest deadline, excluding nonblocking probes. `driver_due` means no time remained. A returned eventfd takes precedence over other ready descriptors.
+- `direct_udp` sums local reactors or is null without one. `send_batches` and `submitted_packets` count batches and datagrams accepted by the socket, at syscall return for epoll and on successful completion for `io_uring`. Pending or failed sends do not count. `gso_batches` and `gso_packets` include only accepted multi-datagram `UDP_SEGMENT` sends. Plain sends after GSO refusal count only toward the send totals.
+
+In full detail, `queues[].port` is null until sampled. `counters` distinguishes TX descriptors from published packets. `port.counters.rx_oversize_drops` is a decimal string counting complete, valid RX packets dropped above the physical MTU plus 22 bytes, once per packet, not per descriptor. `wakeups` splits RX and TX checks by call site, including flag hits, issued syscalls, gate suppressions and transient errors.
+
+`ownership_dir_full`, `udp_reply_queue_full` and `remote_backpressure` report saturated TCP ownership admission, UDP reply admission and remote TCP buffer pressure respectively; a pressure event is not evidence of packet loss. `direct_attach_fallback` counts attempts to use Remote after a Direct attachment could not be made; `direct_attach_fallback_failed` is the subset that did not bind Remote. Both views use decimal strings. Handoff and Direct fallback counters saturate.
+
+`dns_projection_state` distinguishes `disabled_by_config`, `inactive_no_domain_rules`, `staged_closed`, `active_tcp_udp`, `degraded_fallback` (with `dns_projection_reason`), and `closed`. `would_pass_dns` counts shadow decisions, not native traffic. `dns_projection_counters` contains `bank_id`, `inserted`, `memory_bytes`, `reclaim_errors`, `reclaimed`, `renewals`, `revocations`, `saturated`, `saturation_rotations`, `scanned` and `skipped` from the sampled bank; `revocations` counts policy withdrawals only, while `renewals` and `saturation_rotations` count expiry extensions and full-bank pressure rotations separately. honk exposes no domain or IP.
+
+`notrack_observed` is a boolean in both views. Once true, it stays true for the capture lifetime, including reloads; it records an observed rule, not a rule hit or a projection fallback.
+
+`dns_decisions` is a low-frequency sample of cumulative counters for this capture. `pass_dns_d1` counts first native authorizations; `pass_dns_d1_pending_retry` counts reauthorized packets before a conntrack match. Neither includes CT hits or proves delivery. `drop_native_pending_conflict` counts packets whose pending owner could not be reauthorized. `dns_native_pending_capped` is a refusal of a native slot, not a drop. `drop_hold_contention`, `drop_hold_unavailable`, and `hold_guard_release_failed` distinguish an unresolved same-key race, unavailable coordination resources, and failure to release an owned guard. `hold_insert_failed` counts drops after the pending hold table insert failed; for Host TCP, `host_direct_tcp_insert_failed` counts failed TCP ownership insertions. Counter values are decimal strings; null means no reading, not zero.
+`hold_retire_failed` records failed pending cleanup or accounting independently of the current packet's CT verdict. A confirmed CT pass is not evidence that native credit was returned.
+
+For XDP Host, `host_meta_insert_failed` counts refused Endpoint metadata publications. `host_direct_unrecorded` counts packets proved Direct that could not retain a new UDP hold because the table was full; it does not count successful connections. `host_late_packet` counts private TUN input rejected for a missing, invalid, future or more-than-30-second-old admission timestamp. It is not a TCP idle timeout or a NIC drop counter.
+
+Each queue identifies its actual `namespace_cookie`, `attachment_generation`, `ifindex` and `queue_id`, actual `mode` (`copy` or `zerocopy`), `ring_capacity` and RX/control/bulk frame capacities. A physical queue can serve several logical realms. `sequence`, `attempted_at_unix_ms` and `last_success_at_unix_ms` identify sampling attempts and the latest successful socket read; timestamps are decimal Unix milliseconds, and all full-width integers are decimal strings. Sequence and read-error counts saturate. Queue `socket` contains the six raw cumulative XDP_STATISTICS counters: `rx_dropped`, `rx_invalid_descs`, `tx_invalid_descs`, `rx_ring_full`, `rx_fill_ring_empty_descs` and `tx_ring_empty_descs`. `rings` contains raw `producer`/`consumer` u32 indices for `rx`, `tx`, `fill` and `cq`; these wrap and are descriptor indices, not packet counts.
+
+Sampling runs outside DEBUG filtering, at most once per second on existing owner turns, plus a final sample before normal socket close. There is no new idle timer: a quiet queue may retain an old observation. Socket and ring reads are sequential, not an atomic snapshot across counters, rings or queues. `socket_available: false` with null `socket` means unobserved or unavailable, never zero loss; after an attempted failure `socket_error` is `statistics_unavailable`, optional `socket_errno` preserves the numeric errno, and `socket_read_errors` increases even without an errno. `last_success_at_unix_ms` may remain older after failure, but stale successful counters are not returned as current data. Errors remain nonfatal. `rx_fill_ring_empty_descs` records kernel empty-FILL events, not a packet-loss rate; a populated current FILL ring does not disprove earlier starvation. Counters are neither summed into total loss nor converted to rates/deltas.
+
+Lifecycle is `starting` until actual activation, then `active`, `closing` after capture admission closes, `closed` after socket teardown, or terminal `failed_retained` when failure retains capture ownership/UMEM. Terminal states freeze lifecycle; policy reload preserves the same attachment identity and counters. HTTP reads only project retained values: they do not sample sockets, advance sequence, reset counters or alter polling/admission. Diagnostic readers retain the observation's memory funding, without retaining a Port, FD or packet lease.
 
 The optional [business-connection grace](./global.md#shutdown) does not permit detaching unfinished cleanup to claim success. Already-started blocking work is not cancelled by aborting an async wrapper: the StateTick maintenance owner warns after its nominal stop deadline and continues to join the actual SQLite work. Blocking credential KDF/database work and an already-started NSS lookup also retain their real join.
 
@@ -1541,7 +1659,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/logs` | Stream tracing events over WebSocket or chunked JSON lines from one shared 256-slot broadcast queue; `?level=` defaults to `info`. |
 | GET | `/dns/query` | Resolve `?name=` through honk DNS and return DoH-style JSON; `?type=` defaults to `A`. |
 | POST | `/cache/fakeip/flush` | Compatibility no-op returning 204; no FakeIP mappings are persisted to flush. |
-| POST | `/cache/dns/flush` | Flush the live DNS cache, its persisted DNS state, and domain-upstream bootstrap caches. |
+| POST | `/cache/dns/flush` | Flush the live DNS cache and its persisted DNS state. |
 | GET | `/providers/proxies` | Expose non-empty groups as Clash proxy providers. Each provider is a group, not a subscription; subscription state is under [Provider observations and refresh](#provider-observations-and-refresh). |
 | GET | `/providers/rules` | Return the current stub document `{"providers":[]}`. |
 | GET | `/ui`, `/ui/*` | Redirect `/ui` to `/ui/` and serve the configured external UI directory. |
@@ -1556,11 +1674,13 @@ Each subscriber's level filter runs after the shared queue. Lagged clients skip 
 {"version":"honk <build-version>","premium":true,"meta":true}
 ```
 
-`GET /configs` also returns fixed compatibility fields that configure nothing: `mode-list: ["Rule","Global","Direct"]`, `port`, `socks-port` and `mixed-port` of 0, `allow-lan` and `ipv6` false, `bind-address: "*"`, the configured `log-level`, and `tun: {"enable":false}`.
+`GET /configs` also returns `mode-list: ["Rule","Global","Direct"]`, `port`, `socks-port` and `mixed-port` of 0, `allow-lan: false`, `bind-address: "*"` and the configured `log-level`. Without `datapath.tun`, `ipv6` is true and `tun` is `{"enable":false}`. With TUN, `ipv6` is true only when `address6` is configured, and `tun` is `{"enable":true,"device":"<name>","mtu":<mtu>,"stack":"honk"}`; these fields report accepted configuration, not runtime health.
 
 `GET /proxies` returns `{"proxies":{"<name>":<document>}}`; `GET /proxies/{name}` returns one document. A node document has `name`, `type`, `udp: true`, `alive` and `history`. A group document has `name`, `type`, member names in `all`, its TCP choice in `now` and `history`; Score adds `scoreVerification`. `GLOBAL` has `type: "selector"`, `all` and `now` but no `history`.
 
-Node `type` is `Shadowsocks`, `Trojan`, `Vmess`, `Vless`, `Socks5`, `Hysteria2`, `Tuic`, `Juicity`, `AnyTLS`, `Chain`, `Direct` or `Reject` (for `block`). Group `type` is `selector`, `url_test`, `load_balance` or `fallback`; Score reports `url_test`. A `history` entry is `{time,delay}` from the latest real TCP IPv4 measurement. Node `alive` is the TCP health state of the address families that have a result from qualified health checks or real traffic: `true` when any of them is alive or none has a result yet, `false` when all of them are dead; `history` keeps the last successful sample, so a node with `alive: false` can still show a delay.
+Node `type` is `Shadowsocks`, `Trojan`, `Vmess`, `Vless`, `Socks5`, `Hysteria2`, `Tuic`, `Juicity`, `AnyTLS`, `WireGuard`, `Chain`, `Direct` or `Reject` (for `block`). Group `type` is `selector`, `url_test`, `load_balance` or `fallback`; Score reports `url_test`. A `history` entry is `{time,delay}` from the latest real TCP IPv4 measurement.
+
+`alive` is true if any measured TCP address family is alive or neither has a result yet. An unmeasured family cannot mask a failure. A dead node can still have `history`. Each node uses its own ID, including `Chain` (not a vote across hops), `Direct` and `Reject`. Built-in direct and block failures do not mark them dead. Provider entries use their representative leaf. Groups and `GLOBAL` omit `alive`.
 
 `GET /rules` returns `{"rules":[{"type","payload","proxy"}]}`, built from the configured routing rules, without native rule IDs or a fallback row.
 
@@ -1645,17 +1765,15 @@ A measurement admitted before reload can still return its result. Registered nod
 
 `/proxies/{name}/delay` returns `{"delay":12}`. `/group/{name}/delay` returns `{"<member>":12,...}`. Delays are milliseconds, capped at 65535. Either route can reselect a URLTest group only while its original group manager is still current.
 
-On-demand delay exchanges do not report business outcomes or populate configured Score comparison cohorts. Actual preliminary server or session preparation may report aggregate warm-up setup only. It does not fabricate the caller's URL as its own target or provide promotion proof.
+On-demand delay measurements are neither business outcomes nor comparable Score probe waves.
 
-Both delay routes retain admitted jobs through measurement cleanup even if the HTTP client disconnects. Owner-admission `503` responses distinguish exhausted capacity, stopped checks and failed workers. A QUIC probe timeout or normal close linger is a measurement result, not a failed health owner. After the bounded peer-notification grace, Quinn drivers and then packet-adapter workers are stopped and joined.
+Both delay routes retain admitted jobs through measurement cleanup even if the HTTP client disconnects. Owner-admission `503` responses distinguish exhausted capacity, stopped checks and failed workers. A QUIC probe timeout or normal close linger is a measurement result, not a failed health owner. The probe drives the handshake and bounded close on the caller's task; the grace period does not enter the measured latency.
 
 Actual owned-worker failure still closes health admission.
 
 ### Score group representation
 
-A configured `policy: score` group is represented as Clash `type: "url_test"` for compatibility. Its `all` list keeps the same direct member tags as other groups, while `now` reports the current aggregate TCP winner rather than any one exact target's private selection. Score remains automatic and authoritative: `PUT /proxies/{name}` is rejected rather than pinning a member.
-
-No score cell or scorer-only target data is added to proxy documents. `/stats.score` contains only the safe aggregate counters documented below. `/connections` retains its established destination metadata.
+Clash presents Score as automatic `type: "url_test"`. `all` contains direct member tags, `now` uses the aggregate TCP choice, and `PUT /proxies/{name}` is rejected. The Native Score detail fields are not added here or to `/stats`; `/connections` keeps its existing destination metadata.
 
 ## Mode and selector mutations
 
@@ -1687,7 +1805,7 @@ Set `experimental.clash_api.external_ui` to serve a static dashboard directory. 
 
 `assets.ui.url` replaces the built-in zashboard URL, while `HONK_UI_DOWNLOAD_URL` remains the highest-precedence override.
 
-Every download hop accepts only HTTP(S), with at most five redirects and a 128 MiB limit on the downloaded ZIP body. HTTPS-to-HTTP redirects and IP-literal hosts are allowed. Each hop follows routing or the effective route from `assets.ui.route` then `assets.route`.
+Every download hop accepts only HTTP(S), with at most five redirects and a 128 MiB limit on the downloaded ZIP body. Extraction accepts at most 128 MiB and 10,000 entries. Downloads allow HTTPS-to-HTTP redirects and IP-literal hosts. Each hop follows routing or the effective route from `assets.ui.route` then `assets.route`.
 
 `assets.ui.route` overrides `assets.route` for the initial request and redirects. `direct` uses the direct HTTP client. A group forces its selected outbound leaf.
 
@@ -1712,8 +1830,12 @@ Download or extraction failures are logged and do not stop the engine.
 ```text
 {
   outbounds: [{ name, totalConns, activeConns, upload, download, errors }],
+  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, handoff_edges, worker_edges, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
   pool: { readyHits, readyMisses, entries },
   dns: {
+    exchange_budget_exceeded, parallel_loser_cancelled, fallback_hedged,
+    persistence_oversize_dropped, swr_refresh_dropped, swr_refresh_failed,
+    node_host_lookup_failed, cache_bypassed, projection_suppressed,
     socketAdmission: { refused, timeouts },
     proxyAdmission: { timeouts },
     pressure: { retiredUdpPools, retiredTransports }
@@ -1787,11 +1909,20 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 
 | Field | Meaning |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the credits it needs (one for single-family strategies, two for dual-stack strategies). |
+| `socketAdmission.refused` | Endpoint network bootstrap refused because the whole DNS socket partition is smaller than the two credits it needs. |
 | `socketAdmission.timeouts` | Mandatory physical socket admission calls that return because their admission deadline expires. |
 | `proxyAdmission.timeouts` | Mandatory proxy stream or non-raw packet preparation admission calls that return because their admission deadline expires. |
 | `pressure.retiredUdpPools` | Idle UDP socket pools selected for pressure retirement, once per detached pool. |
 | `pressure.retiredTransports` | Idle TCP, TLS, HTTP/2 or QUIC transport pools first selected for pressure retirement; resuming retained teardown does not count again. |
+| `exchange_budget_exceeded` | Attempt refused by the shared 12-exchange budget. |
+| `parallel_loser_cancelled` | Started parallel loser cancelled, excluding completed or unstarted lanes. |
+| `fallback_hedged` | Fallback hedge actually dispatched, excluding ineligible previews. |
+| `persistence_oversize_dropped` | One persistence row over 4 KiB, before or after encoding. |
+| `swr_refresh_dropped` | Refresh admission refused. |
+| `swr_refresh_failed` | Admitted refresh execution failed. |
+| `node_host_lookup_failed` | An authoritative, claimed node-host lookup failed. |
+| `cache_bypassed` | Resolution bypassed the answer cache. |
+| `projection_suppressed` | Projection disabled for an otherwise effective routing update. Ordinary retain is not counted. |
 
 `socketAdmission.refused` and `socketAdmission.timeouts` are disjoint. Initial contention, optional UDP shard-growth misses and caller cancellation do not count as admission failures. Counters advance at admission, not once per singleflight follower or client reply. Pressure counters describe selected resources, not queries, drops or descriptors already released. One transport pool may own multiple sockets. DNS admission failure may render as `SERVFAIL`, independently of singleflight `REFUSED`. Existing throttled failure logging is unchanged.
 
@@ -1809,21 +1940,22 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 | --- | --- |
 | `srttUs`, `cwndBytes`, `currentMtu` | Average across active connections; zero when none are active |
 | `receiveWindowBytes`, `receiveWindowAvailableBytes`, `streamReceiveWindowBytes` | Average across active connections; zero when none are active |
-| `sendWindowBytes`, `sendWindowAvailableBytes` | Average across active connections; zero when none are active |
-| `flowReceivedBytes` | Stream bytes delivered to applications |
-| `flowSentBytes` | Stream bytes acknowledged by peers |
+| `sendWindowBytes`, `sendWindowAvailableBytes` | Cumulative peer-advertised connection credit and its unused portion, respectively. Both are averages across active connections, or zero when none are active. |
+| `flowReceivedBytes` | Stream bytes released from receive flow-control accounting, including discarded data, not just application reads. |
+| `flowSentBytes` | Stream bytes accounted as accepted for sending, not acknowledged by the peer. Cancelling unsent data can reduce the count. |
 
 The byte counters include completed pooled connections, as do the packet, UDP-byte, I/O, loss, black-hole and congestion counters.
 
-Pooled TUIC, Juicity and Hysteria2 connections sample flow-control state once per second.
+Pooled TUIC, Juicity and Hysteria2 connections sample flow-control state once per second. Only the connection and stream receive floors are adaptive. The receive-rate EWMA estimates BDP from changes in the connection's receive byte accounting, giving a new sample 10% weight after initialization.
 
 | Window-growth input | Effect |
 | --- | --- |
-| Ten-second receive and send goodput EWMA, RTT of at least 80 ms and three consecutive high-BDP samples | Raise the live connection's receive or send floor toward `2 x BDP`. |
-| Peer `DATA_BLOCKED` or `STREAM_DATA_BLOCKED` | Direct evidence of a constrained advertised window. Bypass the RTT gate and double the connection or stream receive floor. |
-| Zero-progress sample while connection credit remains pressured | Preserve, but do not advance, the connection-level streak. |
+| Positive receive progress, RTT of at least 80 ms, and estimated BDP near the current connection receive window | Count a qualifying connection sample. Three are required for a promotion toward `2 × BDP`. |
+| Peer `DATA_BLOCKED` | Count a qualifying connection sample without the RTT gate. On promotion the target is the larger of the usual BDP-based target and twice the current connection receive window, since the blocked window may suppress the estimated rate. |
+| Peer `STREAM_DATA_BLOCKED` | Target twice the current stream receive window without a three-sample requirement. Aggregate connection throughput cannot identify a single stream's demand. |
+| Zero receive progress without new `DATA_BLOCKED` | Preserve, but do not advance, a connection streak only while RTT and BDP still qualify and receive credit remains pressured. |
 
-A throttling window understates the goodput-derived estimate. Each floor has its own five-minute promotion cooldown. Automatic promotions stop at 32 MiB without lowering larger explicit configurations.
+Each receive floor has its own five-minute promotion cooldown. Automatic promotions stop at 32 MiB without lowering larger explicit configurations. The floors apply to the live connection and to active and future streams without reconnecting.
 
 honk never shrinks a learned window because application demand is low. It never changes congestion control on a live connection.
 
@@ -1834,10 +1966,10 @@ honk never shrinks a learned window because application demand is low. It never 
 | `lostPackets` | Packet losses excluding PLPMTUD probes |
 | `sentPlpmtudProbes`, `lostPlpmtudProbes` | Separate PLPMTUD probe counters |
 | `txIos`, `rxIos` | I/O counts exposing batching efficiency |
-| `transportTxWouldBlock` | Full 64-packet adapter queues; Quinn retries |
+| `transportTxWouldBlock` | Retained compatibility field; there is no intermediate transmit queue |
 | `transportTxDrops` | Datagrams intentionally discarded after the proxied transport reports congestion or timeout |
-| `transportRxDrops` | Full adapter receive queues |
-| `sessionRxDrops` | Full 256-packet TUIC or Hysteria2 session queues |
+| `transportRxDrops` | Retained compatibility field; the driver receives directly from the transport |
+| `sessionRxDrops` | Datagrams dropped because a TUIC or Hysteria2 session receive queue was full |
 | `sendTimeouts` | UDP sends on a metrics-enabled connection whose deadline expired while still admitted into that connection's current no-ACK wait |
 | `pathStalls` | Shared QUIC connections retired by the path watchdog after a full no-ACK grace |
 
@@ -1845,126 +1977,15 @@ honk never shrinks a learned window because application demand is low. It never 
 
 ### Score selection-reason fields
 
-`score.groups` is an additive part of the authenticated `/stats` response. It is an empty array when no group currently uses `policy: score`. Otherwise it contains every current Score group, including groups with no resolved leaves, sorted lexicographically by `name`.
-
-Each group always has both `tcp` and `udp` objects, and each object always has every `R` field above. Missing network activity is represented by zeroes, never omitted fields.
-
-Each `R` value is a saturating `u64` count, not a latency, throughput or health measurement. One authorized multi-candidate Score Apply records one final reason:
-
-| Final reason | Meaning |
-| --- | --- |
-| `coldExplore`, `periodicExplore` | Validation |
-| `incumbentIneligible` | Leaving an incumbent outside ordinary eligibility |
-| `freshFailureBypass` | An eligible incumbent has an unresolved business failure. |
-| `insufficientEvidenceHeld` | No challenger earns promotion, and the ordinary utility winner lacks a qualified shared performance comparison. |
-| `directionalTradeoffHeld` | No challenger earns promotion. A comparison has at least 10% gain in one known direction but greater than 10% loss in another. |
-| `incumbentHeld` | The comparison does not clear the hold margin. |
-| `reliabilityWinner`, `performanceWinner` | Otherwise retain their alternative-eligibility classification. |
-
-`performanceWinner` alone proves neither improvement nor a switch. `insufficientEvidenceHeld` does not mean reliability history is absent.
-
-| Additional counter | Meaning |
-| --- | --- |
-| `ordinarySwitch` | Actual committed ordinary A→B choices |
-| `switchFlap` | Returns to the prior winner within eight same-target ordinary choices |
-| `deadFiltered`, `failStreakExcluded`, `exploreBackedOff` | Affected candidates per rank |
-
-First choices, trials and missing prior history cannot add switches. Peek, API reads, singleton bypass and last resort do not increment reason counters. Nested-group ranks are not a one-to-one count of dispatched connections.
-
-For UDP, `deadFiltered` also counts candidates excluded by protocol or configuration incapability. It is a candidate-filter count, not a count of newly failed nodes or business attempts. These exclusions do not add Score failures or exploration backoff.
-
-`carrierPressure` counts fresh carrier-family episodes admitted into an existing group and network aggregate cell, not packets or failed connections. Duplicate heartbeat reads do not increment it. `carrierValidation` counts periodic validation selections while the ordinary winner has a carrier hint newer than the previous validation.
-
-It is an overlapping diagnostic count, not another exclusive reason or proof that the hint alone caused the selection. Hints do not alter business reliability, qualification or health. These fields are readonly on API reads.
-
-Carrier observations arrive from the control heartbeat independently of selection calls.
-
-`carrierRttPressure` and `carrierLossPressure` retain the accepted episode's reason. An episode indicating both increments both reason counters but increments `carrierPressure` only once. These overlapping counts do not identify a specific carrier or transport, measure an application loss rate or add failures.
-
-Duplicate or stale hints increment none of them. TCP loss pressure means retransmission pressure, not confirmed application packet loss.
-
-Counters begin at zero on process start and accumulate in process memory only. They survive a successful reload while the group name remains configured, including zero-leaf and temporary Score-to-non-Score-to-Score transitions. Non-Score groups are hidden from this response.
-
-A committed deletion prunes that name's counters, and a recreated name starts at zero. Generation-fenced superseded managers cannot mutate counters after replacement, including after same-name recreation. The snapshot is copied before JSON serialization, so reading it cannot mutate selection state.
-
-`/stats.score` exports group names, fixed TCP and UDP reason, verification and budget fields, a root business count, and bounded evidence-cache totals. It contains no node identity, target, domain, IP or port, raw cell, cadence key, authority or credential. Existing public member names in `/proxies` and destination metadata in `/connections` remain unchanged.
+`/stats.score.groups` reports TCP and UDP counters by group. `ordinarySwitch` counts a model switch away from an existing winner; the first selection does not count. `switchFlap` remains a compatibility counter, not a switching rule. `deadFiltered` and `failStreakExcluded` concern candidates, not independent business failures. Admitted carrier pressure can accelerate a probe comparison without counting as a failed flow. Reads do not increment counters.
 
 ### Score verification
 
-Score group objects in `/proxies` and `/proxies/{name}` add `scoreVerification`. Its fixed objective is `responseQualityWithAvailability`, and its scope is `aggregate`, not a certificate for every exact destination. `tcp` and `udp` each contain:
-
-| Field | Meaning |
-| --- | --- |
-| `selected` | Existing public member tag for this readonly evaluation, or null with no ordinary eligible candidate. TCP `now` uses this same evaluated choice when present. |
-| `state` | `provisional` or `observedUsable`; the latter requires four distinct targeted Traffic reporters with RX after setup and TX in one uninterrupted cohort, whose latest eligible RX is less than 60 seconds old. An applicable failure or reload, or a 60-second gap, resets the cohort; clones or repeats cannot add credits. This does not grant cold qualification. In a genuine post-failure cohort the same four credits may independently earn scoped recovery; aggregate usability does not qualify every exact target. |
-| `challengers` | Fresh pairwise response comparisons between `selected` and evaluated challengers; see below. |
-| `nextAction` | `nextBusinessFlow` names future real-work demand for evidence, ordinary qualification or recovery, not a reservation or dispatched I/O; inspect `waitReason`. `backoff` retains failure isolation; `none` means no actionable missing work. Missing transfer evidence never creates work; directional goodput waits for real offered load. |
-| `question` | `none`, `availability`, `response`, `qualification` or `recovery`: the next unresolved evidence question. No remaining action reports `none`; backoff retains the blocked candidate's question rather than the settled winner's. |
-| `waitReason` | Why work is waiting; values and aggregate-scope rules are listed below. A wait does not prove that work will succeed. |
-| `coverage` | `scope` (`all` or `bounded`); `candidates` counts the whole visible candidate view, `evaluated` its intersection with the shared serving pool, and `unevaluated` the difference. The winner gets no extra slot. Parent routes and targets share that pool; TCP and UDP remain separate. Out-of-pool members receive no ordinary or optional policy work. These are not counts of distinct leaves across existing connections. `pending` counts evaluated members with an open question, including qualification or recovery work for members that already have a comparison. |
-| `network`, `targetFamily`, `healthFamily`, `targetSpecific` | Transport and scope dimensions. This aggregate endpoint has no exact target and exports no domain, IP, port or raw node ID. |
-
-| `waitReason` | Meaning |
-| --- | --- |
-| `none` | No wait |
-| `budget` | Credit unavailable, or repeated trial failures pause trials behind a usable selection |
-| `comparableTraffic` | Future comparable business is needed. |
-| `inFlight` | Sufficient matching-target work exists, or the separate four-work node ceiling applies. |
-| `backoff` | Failure isolation |
-
-Aggregate reads inspect retained IPv4 and IPv6 scopes without creating them:
-
-- Both scopes budget-blocked: `budget`.
-- Either scope available or unseen: future comparable traffic remains possible.
-- Otherwise: retain the in-flight wait.
-
-A readonly or peek read uses committed participant membership without reranking. Apply initializes and refreshes that membership. Before initialization, readonly reads use a temporary bounded projection.
-
-See [evaluation-set lifecycle](../design/groups.md#conditional-verification).
-
-`challengers` lists the selected member's current original pairs with a fresh qualified response metric. These are the same pairs that ordinary promotion reads. A member without such a metric is omitted, and the list is empty when none has one.
-
-Each entry has `name`, `basis`, `relation`, `reporters` and `validForMs`. `name` is the public member tag, a display label that need not be unique across nested paths. `basis` is `targetResponse`, `commonTargets` or `configuredProbe`, and `relation` is `selectedFaster`, `equivalent` or `challengerFaster`. `equivalent` uses the inclusive symmetric band `high - low <= 0.1 × low` on actual response values, including zero and sub-millisecond values.
-
-`reporters` is the weaker side's retained distinct-reporter support: each of four blocks retains up to four IDs, and their deduplicated union can reach sixteen. This is not the exact count of every observed reporter. `validForMs` is the remaining validity of that response metric.
-
-Business blocks last 15 seconds and expire at block start plus 60 seconds. Configured-probe blocks use `max(15s, 2I)` for the producer's interval `I`, with validity bounded by both the oldest supporting block's four-block retention deadline and the weaker side's latest support plus `max(60s, 2I)`. Existing failure, reload and incarnation fences remain.
-
-`commonTargets` uses at most eight canonical equal-weight response-qualified shared targets, not unrelated aggregate averages. Setup and warm-up are not comparison evidence.
-
-A relation describes measured response time only. It is not a promotion decision, a reliability or bandwidth verdict, an error probability or a guaranteed optimum. It does not certify the selected member against members absent from the list. Ordinary switching still applies its own completion-dependent margin and reliability, availability and directional protections.
-
-Reads do not dispatch validation or change counters.
-
-`/stats.score.groups[].verification.tcp` and `.udp` add saturating counters: `provisionalSelections`, `usableSelections` and `validationSelections`. They advance only on authorized Apply.
+`scoreVerification` is a read-only compatibility view in `/proxies` and `/proxies/{name}`. It retains `objective`, `scope` and separate TCP/UDP results. `selected` is the ordinary aggregate choice or null; `state` reflects whether the selected leaf has recorded a reply. `coverage` is `{scope, candidates, evaluated, unevaluated, pending}`, with `scope` equal to `bounded` or `all`. `network` is `tcp` or `udp`, `healthFamily` is always `ipv4`, `targetFamily` is always null, and `targetSpecific` is always false. `challengers` is empty and `nextAction`, `question` and `waitReason` are `none`; the response does not schedule work or certify an optimal path.
 
 ### Score work budget and observed costs
 
-`/stats.score.businessStarts` counts unique original Score business starts across nested groups. `/stats.score.groups[].budget.tcp` and `.udp` aggregate retained target-family scopes. Nested group totals must not be summed as unique businesses.
-
-Original work counts even when selected as a trial. Continuations, including a different network or target family, earn no additional original credit. Node-specific work starts before proxy DNS or physical-dial admission waits, independently of the reporter's physical and logical I/O boundary.
-
-DNS query lifecycle admission is a synchronous open or closed check before that work, not a physical-admission wait.
-
-Budget counters report recorded ledger values. Readonly wait and cold-start decisions also account for credit refundable from expired pending reservations; they do not update `refunded`, `expired` or other counters.
-
-| Fields | Meaning |
-| --- | --- |
-| `businessStarts` | Original starts summed over retained scopes. |
-| `scopes` | Retained scope count. |
-| `earningPeriod` | Fastest current earning period `q` across scopes: 16 normally. A scope uses 8 when its group sees at least two flows per second and recent trials mostly succeed. Before any scope exists, the value is 0. This is not a denominator for a combined-scope budget formula. Each scope freezes cold allowance `B` at creation and earns `1/q` per original start using the then-current `q`. Per scope, `spent + reserved` never exceeds `B` plus whole earned credit. |
-| `sources.cold`, `sources.periodic`, `sources.recovery` | Started work by source: cold-token trial, earned-token trial or budget-neutral continuation. `recovery` includes TCP replacement, DNS rerouting or UDP-to-TCP fallback, and UI and subscription redirects, not only retries after errors. It is neither an optional trial nor new original business. Ordinary non-trial work has no source bucket. |
-| `trialStarts`, `spent`, `reserved` | Begun optional trials, cumulative spent tokens and outstanding unbegun token reservations. Begin spends once; cancellation after begin does not refund. |
-| `coldAllowance`, `coldAvailable`, `earnedAvailable` | Summed frozen initial allowances and current available credit. Each scope retains at most eight unspent earned tokens. Time, reads, target churn and evidence expiry earn none; retained reload or membership changes do not reset currency. |
-| `budgetBlocked`, `inFlightBlocked`, `refunded`, `expired` | Denied reservation counts (`budgetBlocked` also counts candidates a scope refuses while failing trials pause it), last-reference or unbegun invalidation refunds, and expired in-flight tracking entries. Only unbegun reservations refund; tracking expiry never refunds begun work. |
-| `trialSuccess`, `trialFailure`, `trialCancelled` | Exactly-once outcomes of begun optional trials. Rejection, shutdown or neutral cancellation belongs to `trialCancelled`. `trialFailure` is actual observed failure, not the extra failures caused by choosing a trial instead of an unobserved alternative. |
-| `trialSetupHistogram`, `trialSetupMillis`, `trialElapsedMillis` | Eight fixed log2-millisecond setup buckets (slot 0 includes 0–1 ms; final slot includes 128 ms and above), summed observed setup duration, and summed start-to-settlement duration. These measure actual trial cost, not causal extra latency or overhead. |
-
-`/stats.score.cache.comparisonCells` is capped at 512. `comparisonLogicalBytes` charges the comparison store, vector capacity and owned key capacity. `comparisonLogicalCapacity` is its implementation-sized worst-case allocation bound, no greater than 1 MiB.
-
-Neither is measured process RSS or the size of all Score state. Allocator overhead and other process allocations are excluded. `comparisonEvictions`, `comparisonExpired` and `comparisonRejected` count store removal and admission events.
-
-Readonly expiry can invalidate support before physical removal increments a counter. Existing exact and aggregate LRU fields are unchanged.
+The wire keys remain compatible. `businessStarts` counts unique original admissions at the root, or starts in the named group/network; a continuation in a shard contributes to `sources.recovery`. Do not sum nested groups as unique flows. Optional-trial credit, spend, comparison-store and cost fields remain zero under v2; no budget buys challenger traffic. The exact-cache counts describe bounded target avoidance, not exported target identities.
 
 ### Outbound and ready-pool fields
 
